@@ -71,7 +71,7 @@ class Checks(unittest.IsolatedAsyncioTestCase):
 
     async def test_consent(self):
         with patch.object(self.a,"model",return_value="Tushunarli.") as model:
-            for i,t in enumerate(["/ai","/ai","Savol","parol 123456","/off","Salom"],1):
+            for i,t in enumerate(["Salom","AIga roziman","Savol","parol 123456","AIni o‘chir","Salom"],1):
                 await self.a.handle(msg(i,t))
             model.assert_called_once_with("Savol",[],tone_for("Onajon"))
             self.assertNotIn(42,self.a.history)
@@ -196,3 +196,22 @@ class Checks(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(model.call_args.args[1]),2)
             self.assertNotIn("Onajon",str(model.call_args.args[1]))
             self.assertNotIn("Onajon",self.send.call_args.args[1])
+
+    async def test_saved_choice(self):
+        a=self.a
+        await a.handle(msg(1,"Salom"))
+        self.assertIn("AIga roziman",self.send.call_args.args[1])
+        await a.handle(msg(2,"ha"))
+        self.assertNotIn(42,a.ai)
+        await a.handle(msg(3,"AIga roziman",fwd_from=True))
+        self.assertNotIn(42,a.ai)
+        await a.handle(msg(4,"AI ga roziman!"))
+        self.assertIn(42,a.ai)
+        restored=agent.Agent(a.client,agent.load(self.state),True,state=self.state)
+        self.assertEqual(restored.ai,{42})
+        cloud=agent.Agent(a.client,agent.load(self.state),True,lambda *args:"ok",self.state)
+        self.assertNotIn(42,cloud.ai)
+        await restored.handle(msg(5,"Mayli",out=True))
+        await restored.handle(msg(6,"AIni o‘chir"))
+        self.assertNotIn(42,restored.ai)
+        self.assertEqual(agent.load(self.state)["42"],"disabled")

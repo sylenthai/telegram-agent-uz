@@ -3,10 +3,10 @@ import json
 import re
 import unicodedata
 
-NOTICE = ("Men avtomatik yordamchiman. Faqat shu chatda /ai dan keyingi "
-          "matnlaringizni ushbu kompyuterdagi AI bilan qayta ishlashga rozi "
-          "bo‘lsangiz /ai yuboring. /off bilan AI ni o‘chirasiz, "
-          "/stop barcha avtomatik javoblarni to‘xtatadi.")
+NOTICE = ("Men avtomatik yordamchiman. «AIga roziman» deb yozsangiz, "
+          "shu chatdagi keyingi matnlaringiz va oxirgi 3 savol-javobni "
+          "shu kompyuterdagi AI orqali qayta ishlayman. Tanlov saqlanadi. "
+          "Bekor qilish uchun «AIni o‘chir» deb yozing. Maxfiy ma’lumot yubormang.")
 SAFE = "Bu masalani akkaunt egasi bilan bevosita hal qilganingiz ma’qul."
 PREFIX = "🤖 "
 SECRET = re.compile(r"\d(?:[ -]*\d){3}|https?://|www\.|@|parol|password|sk-[a-z0-9_-]{12,}|token|api.?key|"

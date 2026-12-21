@@ -50,10 +50,12 @@ class Agent:
         self.model = model or local_ai
         self.notice = luna.NOTICE if model else NOTICE
         self.mode = 'luna' if model else 'notice'
+        self.offered = self.mode + "-notice-v2"
+        self.enabled = self.mode + "-enabled-v2"
         self.client = client
         self.prefs = prefs
         self.ready = ai_ready
-        self.ai = set()
+        self.ai = {int(k) for k,v in prefs.items() if ai_ready and v == self.enabled and k.isdigit()}
         self.history = defaultdict(lambda: deque(maxlen=6))
         self.jobs = {}
         self.pause = {}
@@ -82,27 +84,46 @@ class Agent:
             self.jobs.pop(uid).cancel()
         if event.out:
             self.pause[uid] = time.time() + 600
-            self.forget(uid)
+            self.history.pop(uid, None)
+            self.pending.pop(uid, None)
             return
-        if event.via_bot_id or time.time() - event.date.timestamp() > 90:
+        if event.via_bot_id:
             return
         text = event.raw_text.strip()
         if not text and not (event.photo or event.document or event.voice):
             return
         cmd = text.casefold() if not event.fwd_from and not event.media else ""
         key = str(uid)
+        phrase = cmd.strip().rstrip(".! ").replace("‘","'").replace("’","'").replace("ʻ","'")
+        if re.fullmatch(r"(?:ai|sun'iy intellekt) ?(?:ni )?o'chir(?:ing)?|ai ?ga rozi emasman",phrase):
+            cmd = "/off"
+        if phrase in ("avtojavobni to'xtat", "avtojavoblarni to'xtat"):
+            cmd = "/stop"
+        stale = time.time() - event.date.timestamp() > 90
+        if stale and cmd not in ("/stop", "/off"):
+            return
         if cmd in ("/stop", "/off", "/start"):
             self.forget(uid)
             if cmd == "/stop":
                 self.prefs[key] = "stop"
                 save(self.state, self.prefs)
                 return
+            if cmd == "/off" and self.prefs.get(key) != "stop":
+                self.prefs[key] = "disabled"
+                save(self.state, self.prefs)
             if cmd == "/start":
                 self.prefs.pop(key, None)
                 save(self.state, self.prefs)
-        if self.prefs.get(key) == "stop" or time.time() < self.pause.get(uid, 0):
+        if stale or self.prefs.get(key) == "stop" or time.time() < self.pause.get(uid, 0):
             return
-        if (text and not text.startswith("/") and not event.media and not event.fwd_from
+        if phrase in ("aiga roziman", "ai ga roziman", "ai'ga roziman", "sun'iy intellektga roziman",
+                      "ha, aiga roziman", "ha, ai ga roziman", "ai bilan ishlashga roziman"):
+            cmd = "accept"
+            if self.ready and self.prefs.get(key) in (self.offered, self.enabled):
+                self.prefs[key] = self.enabled
+                save(self.state, self.prefs)
+                self.ai.add(uid)
+        if (cmd not in ("accept", "/off") and text and not text.startswith("/") and not event.media and not event.fwd_from
                 and len(text) <= 1800 and not SECRET.search(text)):
             prior = self.pending.get(uid, [])
             batch = (prior + [text])[-4:]
@@ -134,14 +155,14 @@ class Agent:
         contact = address(user)
         name = contact if time.monotonic() - self.greeted.get(uid, -3600) > 1800 else ""
         key = str(uid)
-        first = key not in self.prefs
+        first = key not in self.prefs or (self.ready and self.prefs.get(key) not in (self.offered,self.enabled,"disabled","stop"))
         remember = False
         if cmd == "/off":
-            answer = "AI o‘chirildi. /stop barcha avtomatik javoblarni to‘xtatadi."
-        elif cmd == "/ai" and self.ready and self.prefs.get(key) == self.mode:
-            self.ai.add(uid)
-            answer = "Shu chat uchun AI yoqildi. O‘chirish uchun /off yozing."
-        elif cmd in ("/ai", "/help", "/start"):
+            answer = "AI o‘chirildi. Barcha avtomatik javoblarni to‘xtatish uchun «Avtojavobni to‘xtat» deb yozing."
+        elif cmd == "accept" and uid in self.ai:
+            answer = "Rahmat! Endi shu chatda AI javob beradi. Istalgan vaqtda «AIni o‘chir» deb yozishingiz mumkin."
+        elif cmd in ("accept", "/help", "/start"):
+            first = uid not in self.ai
             answer = self.notice if self.ready else "AI hozir mavjud emas. Avtojavobni to‘xtatish uchun /stop yozing."
         elif SECRET.search(text) or len(text)>1800:
             answer = SAFE
@@ -162,7 +183,7 @@ class Agent:
             answer = answer or basic(text, name)
             if not first and self.ready and uid not in self.ai and "aniq javob bera olmayman" in answer:
                 answer += " AI yordamidan foydalanish haqida /help orqali bilib olishingiz mumkin."
-        if first and cmd not in ("/ai","/help","/start"):
+        if first and cmd not in ("accept","/help","/start"):
             answer += "\n\n" + (self.notice if self.ready else "Avtojavobni to‘xtatish uchun /stop yozing.")
         now = time.time()
         for bucket, limit in ((self.sent[uid], 6), (self.sent[0], 30)):
@@ -179,7 +200,7 @@ class Agent:
         if name and name in answer:
             self.greeted[uid] = time.monotonic()
         if first:
-            self.prefs[key] = self.mode if self.ready else "basic"
+            self.prefs[key] = self.offered if self.ready else "basic"
             save(self.state, self.prefs)
         if remember and uid in self.ai:
             self.history[uid].extend([dict(role="user", content=text), dict(role="assistant", content=model_text)])
@@ -248,8 +269,6 @@ async def main(background=False, on_ready=None):
         client.me_id = me.id
         prefs = load(STATE) if STATE.exists() else {}
         ready = bool(model) or available()
-        if ready:
-            prefs = {k:v for k,v in prefs.items() if v in ("stop", "luna" if model else "notice")}
         agent = Agent(client, prefs, ready, model)
         client.add_event_handler(agent.handle, events.NewMessage())
         if on_ready:

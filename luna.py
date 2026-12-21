@@ -10,10 +10,10 @@ from types import SimpleNamespace
 from brain import GUIDE, SECRET, acceptable
 
 MODEL = "gpt-5.6-luna"
-NOTICE = ("Men avtomatik yordamchiman. /ai yuborsangiz, shu chatdagi keyingi oddiy "
-          "matnlaringiz va oxirgi 3 ta savol-javob javob tayyorlash uchun OpenAI "
-          "GPT-5.6 Luna xizmatiga yuboriladi. Maxfiy ma’lumot yozmang. "
-          "/off AI ni o‘chiradi, /stop avtojavoblarni to‘xtatadi.")
+NOTICE = ("Men avtomatik yordamchiman. «AIga roziman» deb yozsangiz, "
+          "shu chatdagi keyingi matnlaringiz va oxirgi 3 savol-javobni "
+          "OpenAI GPT-5.6 Luna orqali qayta ishlayman. Tanlov saqlanadi. "
+          "Bekor qilish uchun «AIni o‘chir» deb yozing. Maxfiy ma’lumot yubormang.")
 
 
 class ServiceError(Exception):
