@@ -11,7 +11,7 @@ FORMATS = "JPEG, PNG, PDF, TXT yoki CSV yuboring. Hajmi 4 MB dan oshmasin."
 PRIVATE = re.compile(r"(?i)passport|pasport|bank.?card|пароль|parol|password|api[_ -]?(?:key|hash)|"
                      r"sk-[\w-]{12,}|token\s*[:=]|BEGIN [A-Z ]*PRIVATE KEY|(?:\d[ -]?){12,}|"
                      r"(?:otp|sms|tasdiqlash)\D{0,12}\d{4,8}")
-ASK = re.compile(r"(?i)\b(tahlil|tekshir|ko[‘’'ʻ]?rib|izohla|tarjima|tushuntir|xulosa|qisqartir|"
+ASK = re.compile(r"(?i)\b(tahlil|tekshir|ko[‘’'ʻ]?rib|asosiy fikr|mazmuni|izohla|tarjima|tushuntir|xulosa|qisqartir|"
                  r"nima|o[‘’'ʻ]?qi|analy[sz]|summari|translate|describe|объясни|переведи|проанализир)|\?")
 
 
