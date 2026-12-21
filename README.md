@@ -33,3 +33,9 @@ Kalitlar %LOCALAPPDATA%\TelegramAgentUZ\luna.bin faylida Windows DPAPI bilan him
 ## Tekshiruv
 
 PowerShell ichida `.\.venv\Scripts\python.exe -m unittest -v` buyrug‘ini bajaring. Testlar haqiqiy Telegramga xabar yubormaydi.
+
+## Windows fon rejimi
+
+Python kutubxonalari o‘rnatilgach PowerShell orqali bir marta `.\install.ps1` ni ishga tushiring. CONTROL.cmd orqali 1 ni tanlang va kalitlarni mahalliy oynaga kiriting. Fon rejimi shaxsiy Telegram + Luna uchun. CONTROL.cmd dagi 2 pauza qiladi, 3 qayta yoqadi. Sozlashdan keyin LUNA.cmd ni alohida ochish shart emas. Sessiyadan chiqish uchun avval pauza qiling, keyin LOGOUT.cmd ni oching.
+
+Windows hisobingizga kirganingizda TelegramAgentUZ-Luna vazifasi boshlanadi. Uzilishda agent qayta urinadi. Qayta ishga tushganda AI uchun yana /ai talab qilinadi. Elektrga ulanganda faqat agent ishlayotganda avtomatik uyqu vaqtincha cheklanadi. Kompyuter o‘chirilsa, qopqoq yopilib uyquga o‘tsa yoki Windows hisobidan chiqilsa javoblar to‘xtaydi. Tarmoq uzilganda barcha xabarlarni qayta ishlash kafolatlanmaydi. Haqiqiy uzluksiz xizmat uchun doim yoqilgan server zarur.

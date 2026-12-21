@@ -112,3 +112,39 @@ class Checks(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("mahalliy",self.send.call_args.args[1])
         m["chat"]["type"]="group"
         self.assertIsNone(luna.Bot.event(m))
+
+    async def test_watch_reconnect_and_pause(self):
+        import watch
+        root = self.state.parent
+        vault = root / "credentials.bin"
+        vault.touch()
+        (root / "luna.bin").touch()
+        pause = root / "paused"
+        calls = []
+        async def fake(background,on_ready):
+            calls.append(background)
+            if len(calls)==1:
+                raise ConnectionError()
+            on_ready()
+            pause.touch()
+            await asyncio.Event().wait()
+        sleep = asyncio.sleep
+        async def fast(_):
+            await sleep(.001)
+        mutex = Obj(Close=lambda:None)
+        with patch.multiple(watch, ROOT=root, PAUSE=pause, STATUS=root/"status.txt"), \
+             patch.multiple(agent, VAULT=vault, main=fake), \
+             patch.object(watch.win32event,"CreateMutex",return_value=mutex), \
+             patch.object(watch.win32api,"GetLastError",return_value=0), \
+             patch.object(watch,"keep_awake"), patch.object(asyncio,"sleep",fast):
+            job=asyncio.create_task(watch.watch(.002))
+            try:
+                for _ in range(100):
+                    await sleep(.005)
+                    if watch.STATUS.exists() and watch.STATUS.read_text()=="Pauza":
+                        break
+                self.assertEqual(calls,[True,True])
+                self.assertEqual(watch.STATUS.read_text(),"Pauza")
+            finally:
+                job.cancel()
+                await asyncio.gather(job,return_exceptions=True)

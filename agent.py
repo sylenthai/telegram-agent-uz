@@ -168,9 +168,11 @@ def available():
         conn.close()
 
 
-async def main():
+async def main(background=False, on_ready=None):
     model = None
-    if "--luna" in sys.argv:
+    if background:
+        model = luna.Luna(load(ROOT / "luna.bin")["key"])
+    elif "--luna" in sys.argv:
         bot = luna.Bot() if "--bot" in sys.argv else None
         model = luna.configure(ROOT, load, save, bot, "--reset" in sys.argv)
         if bot:
@@ -181,7 +183,7 @@ async def main():
     if "--logout" in sys.argv and not VAULT.exists():
         print("Sessiya mavjud emas.")
         return
-    if VAULT.exists():
+    if VAULT.exists() or background:
         config = load(VAULT)
     else:
         print("https://my.telegram.org/apps — API development tools")
@@ -193,9 +195,14 @@ async def main():
     client = TelegramClient(StringSession(config["session"]), config["app_id"], config["secret"],
                             device_model="Telegram Agent UZ", flood_sleep_threshold=0)
     try:
-        await client.start(phone=lambda: getpass.getpass("Telefon (+998...): "),
-                           code_callback=lambda: getpass.getpass("Telegram kodi: "),
-                           password=lambda: getpass.getpass("2FA paroli: "))
+        if background:
+            await client.connect()
+            if not await client.is_user_authorized():
+                raise PermissionError("Telegram login required")
+        else:
+            await client.start(phone=lambda: getpass.getpass("Telefon (+998...): "),
+                               code_callback=lambda: getpass.getpass("Telegram kodi: "),
+                               password=lambda: getpass.getpass("2FA paroli: "))
         me = await client.get_me()
         if me.bot:
             raise ValueError("user account required")
@@ -205,6 +212,10 @@ async def main():
             return
         config["session"] = client.session.save()
         save(VAULT, config)
+        if "--setup" in sys.argv:
+            (ROOT / "paused").unlink(missing_ok=True)
+            print("Sozlandi. Fon rejimi avtomatik ishga tushadi.")
+            return
         client.me_id = me.id
         prefs = load(STATE) if STATE.exists() else {}
         ready = bool(model) or available()
@@ -212,6 +223,8 @@ async def main():
             prefs = {k:v for k,v in prefs.items() if v in ("stop", "luna" if model else "notice")}
         agent = Agent(client, prefs, ready, model)
         client.add_event_handler(agent.handle, events.NewMessage())
+        if on_ready:
+            on_ready()
         print("Agent faol. To‘xtatish: Ctrl+C. AI:", luna.MODEL if model else "mahalliy", "tayyor" if ready else "o‘chiq")
         await client.run_until_disconnected()
     finally:
