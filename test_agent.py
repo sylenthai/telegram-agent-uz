@@ -1,0 +1,92 @@
+import asyncio
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace as Obj
+from unittest.mock import AsyncMock, patch
+
+import agent
+from brain import address, basic, local_ai
+
+
+def msg(i, text="Salom", uid=42, **kw):
+    user = Obj(id=uid, first_name="Oyijon", contact=True, bot=False, deleted=False, is_self=False)
+    data = dict(id=i, chat_id=uid, is_private=True, out=False, raw_text=text, via_bot_id=None,
+                fwd_from=None, media=None, date=Obj(timestamp=time.time),
+                get_sender=AsyncMock(return_value=user), get_input_chat=AsyncMock(return_value=uid))
+    return Obj(**{**data, **kw})
+
+
+class Checks(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.send = AsyncMock()
+        self.a = agent.Agent(Obj(me_id=8,send_message=self.send), {}, True)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.state = Path(folder.name)/"prefs.bin"
+        p = patch.object(agent,"STATE",self.state)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_names(self):
+        self.assertEqual(address(Obj(contact=True,first_name="Ali aka")), "Ali aka")
+        self.assertEqual(address(Obj(contact=False,first_name="Onam")), "")
+        self.assertEqual(address(Obj(contact=True,first_name="@evil")), "")
+        self.assertIn("Onajon",basic("Salom","Onajon"))
+
+    def test_encryption(self):
+        agent.save(self.state,{"test":"demo-data"})
+        self.assertNotIn(b"demo-data",self.state.read_bytes())
+        self.assertEqual(agent.load(self.state),{"test":"demo-data"})
+
+    async def test_filtered(self):
+        for i,kw in enumerate([dict(is_private=False),dict(uid=777000),dict(uid=8),
+                                dict(via_bot_id=1),dict(date=Obj(timestamp=lambda:0))],1):
+            await self.a.handle(msg(i,**kw))
+        m=msg(8)
+        m.get_sender.return_value.bot=True
+        await self.a.handle(m)
+        self.send.assert_not_called()
+
+    async def test_stop(self):
+        await self.a.handle(msg(1,"/stop"))
+        await self.a.handle(msg(2))
+        self.send.assert_not_called()
+        self.assertEqual(agent.load(self.state)["42"],"stop")
+
+    async def test_manual(self):
+        job=asyncio.create_task(self.a.handle(msg(1)))
+        await asyncio.sleep(.02)
+        await self.a.handle(msg(2,"Ok",out=True))
+        await job
+        await self.a.handle(msg(3))
+        self.send.assert_not_called()
+
+    async def test_burst(self):
+        await asyncio.gather(self.a.handle(msg(1)),self.a.handle(msg(2,"Rahmat")))
+        await self.a.handle(msg(2))
+        self.send.assert_called_once()
+        self.assertIn("Arzimaydi, Onajon",self.send.call_args.args[1])
+
+    async def test_consent(self):
+        with patch.object(agent,"local_ai",return_value="Tushunarli.") as model:
+            for i,t in enumerate(["/ai","/ai","Savol","parol 123456","/off","Salom"],1):
+                await self.a.handle(msg(i,t))
+            model.assert_called_once_with("Savol",[],"warm and respectful")
+            self.assertNotIn(42,self.a.history)
+            self.assertNotIn(42,self.a.ai)
+            self.assertIn(agent.SAFE,self.send.call_args_list[3].args[1])
+            await self.a.handle(msg(7))
+            self.assertEqual(self.send.call_count,6)
+
+    def test_ollama(self):
+        with patch("brain.http.client.HTTPConnection") as http:
+            r=http.return_value.getresponse.return_value
+            r.status=200
+            r.read.return_value=b'{"message":{"content":"Hello!"}}'
+            self.assertEqual(local_ai("Hi",[],"formal"),"Hello!")
+            r.read.return_value=b'{"message":{"content":"https://example.com"}}'
+            self.assertFalse(local_ai("Hi",[],"formal"))
+            r.status=503
+            self.assertFalse(local_ai("Hi",[],"formal"))

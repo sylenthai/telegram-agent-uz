@@ -1,0 +1,24 @@
+# Telegram Agent UZ
+
+Windows 10/11 va Python 3.12 uchun shaxsiy avtojavobchi. Telethon yordamida sizning akkauntingizdan 🤖 belgili javob beradi. BotFather tokeni kerak emas.
+
+## Birinchi ishga tushirish
+
+1. [Telegram API](https://my.telegram.org/apps) sahifasida API development tools orqali o‘z ilovangizning api_id va api_hash qiymatlarini oling. [Telegram yo‘riqnomasi](https://core.telegram.org/api/obtaining_api_id).
+2. Ixtiyoriy mahalliy AI uchun AI-setup.cmd ni oching. U winget orqali Ollama dasturini o‘rnatadi va qwen3:4b modelini yuklaydi. Bir necha GB internet va disk kerak. Ollama ishlayotgan bo‘lishi kerak. AI bo‘lmasa ham oddiy javoblar ishlaydi.
+3. START.cmd ni oching. GitHub nusxasida Python 3.12 va py launcher yoki uv kerak. API ID, API hash, xalqaro formatdagi telefon raqami, Telegram kodi va kerak bo‘lsa ikki bosqichli parolni faqat mahalliy oynaga kiriting. Yashirin kiritishda belgilar ko‘rinmaydi.
+4. Kirishingiz bilan barcha yangi shaxsiy chatlarda avtojavob boshlanadi. Sinash uchun boshqa akkauntdan “Salom” yozing. AI tayyorligi oynada ko‘rinadi. Kompyuter, internet va agent oynasi faol qolishi kerak.
+5. Ctrl+C agentni to‘xtatadi. LOGOUT.cmd mahalliy sessiyani Telegramdan chiqaradi. Zarur bo‘lsa Telegram → Settings → Devices ichida Telegram Agent UZ sessiyasini tugating.
+
+## Ishlash tartibi
+
+- Telegramdagi saqlangan ismga qarab “Onajon”, “Dadajon”, “Ustoz” yoki “Ali aka” kabi murojaatlar tanlanadi. Begona profil ismiga ishonilmaydi. Murojaat qoidalarini brain.py ichida o‘zgartirish mumkin.
+- Oddiy rejim salomlashish, rahmat, qo‘ng‘iroq, uchrashuv va narx kabi mavzularga andoza bilan javob beradi. Boshqa matnlarga qabul xabari yuboriladi. Fayl, ovoz va rasm mazmuni tahlil qilinmaydi.
+- AI mavjud bo‘lsa suhbatdoshga avval tushuntirish yuboriladi. U shu chatda /ai yozsa, keyingi oddiy matnlar mahalliy modelga beriladi. /off AI ni o‘chiradi. /stop avtomatik javoblarni to‘xtatadi. /start qayta yoqadi. /help izoh beradi. [Telegram ma’lumotlardan foydalanish shartlari](https://telegram.org/tos/content-licensing)ga rioya qiling.
+- AI suhbatning oxirgi 3 juft xabarini tezkor xotirada saqlaydi. /off, /stop, qo‘lda javob yoki qayta ishga tushirish AI roziligi va tarixini tozalaydi. Oldingi yozishmalar yuklanmaydi. Maxfiy matnlarni aniqlash filtri barcha holatlarni ushlay olmaydi. AI xato qilishi mumkin.
+- Guruh, kanal, bot va Telegramning 777000 xizmat chatiga javob berilmaydi. 90 soniyadan eski xabarlar tashlab ketiladi. 0,65 soniya ichida ketma-ket yozilsa oxirgi xabarga javob beriladi. Siz yozsangiz shu chat 10 daqiqa jim turadi. Limit daqiqada bitta chatga 6 ta, jami 30 ta javob. AI band yoki javobsiz bo‘lsa oddiy rejim ishlaydi.
+- API kalitlari, sessiya va chat sozlamalari %LOCALAPPDATA%\TelegramAgentUZ papkasida Windows DPAPI bilan shifrlanadi. Shu Windows foydalanuvchisi nomidan ishlaydigan dasturlar ularni o‘qishi mumkin. Papkani ulashmang. Telegram kodi va 2FA paroli saqlanmaydi. Git uchun faqat belgilangan fayllar ochiq. GitHub agentni ishlatmaydi.
+
+## Tekshiruv
+
+PowerShell ichida `.\.venv\Scripts\python.exe -m unittest -v` buyrug‘ini bajaring. Testlar haqiqiy Telegramga xabar yubormaydi.

@@ -1,0 +1,10 @@
+*
+!.gitignore
+!agent.py
+!brain.py
+!test_agent.py
+!requirements.txt
+!README.md
+!START.cmd
+!AI-setup.cmd
+!LOGOUT.cmd
