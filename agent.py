@@ -11,6 +11,7 @@ from pathlib import Path
 
 import luna
 import media
+from privacy import IDENTITY, PRIVATE, identity_reply, outgoing, restricted
 from telethon.tl import types
 if sys.platform == "win32":
     import win32crypt
@@ -47,7 +48,8 @@ def load(path):
 
 
 class Agent:
-    def __init__(self, client, prefs, ai_ready, model=None, state=None):
+    def __init__(self, client, prefs, ai_ready, model=None, state=None, memory=None):
+        self.memory = memory
         self.state = state or STATE
         self.model = model or local_ai
         self.notice = luna.NOTICE if model else NOTICE
@@ -76,6 +78,7 @@ class Agent:
         self.cloud = isinstance(model,luna.Luna) and hasattr(client,"iter_download")
 
     async def send(self, uid, peer, text):
+        text = outgoing(text)
         self.sending[uid] = text
         try:
             result = await self.client.send_message(peer,text,parse_mode=None,link_preview=False)
@@ -136,11 +139,28 @@ class Agent:
             except (ValueError,TimeoutError,OSError):
                 return "Fayl hajmi, formati yoki mazmuni sababli tahlilni bajara olmadim. "+media.FORMATS
 
+    def clear_memory(self, uid):
+        self.history.pop(uid,None)
+        self.pending.pop(uid,None)
+        if self.memory:
+            self.memory.clear(uid)
+
+    def context(self, uid):
+        if self.memory and uid in self.ai:
+            try:
+                stored = self.memory.read(uid)
+                if stored is not None:
+                    self.history[uid] = deque(stored,maxlen=6)
+            except Exception:
+                self.history.pop(uid,None)
+                print("Chat memory unavailable")
+        return list(self.history[uid])
+
     def forget(self, uid):
+        self.clear_memory(uid)
         self.offers.pop(uid,None)
         self.ai.discard(uid)
-        self.history.pop(uid, None)
-        self.pending.pop(uid, None)
+        self.peers.pop(uid,None)
 
     async def handle(self, event):
         uid = event.chat_id
@@ -169,6 +189,11 @@ class Agent:
             cmd = "/off"
         if phrase in ("avtojavobni to'xtat", "avtojavoblarni to'xtat"):
             cmd = "/stop"
+        if phrase in ("xotirani tozala","xotirani o'chir","xotirani unut","/forget"):
+            cmd = "/forget"
+            self.clear_memory(uid)
+        elif phrase in ("xotirani yoq","/memory"):
+            cmd = "/memory"
         stale = time.time() - event.date.timestamp() > 90
         if stale and cmd not in ("/stop", "/off"):
             return
@@ -193,7 +218,7 @@ class Agent:
             cmd = "accept"
             if self.ready and (self.prefs.get(key) in (self.offered, self.enabled) or (self.prefs.get(key)==self.legacy and uid in self.offers)):
                 self.enable(uid)
-        if (cmd not in ("accept", "/off") and text and not text.startswith("/") and not event.media and not event.fwd_from
+        if (cmd not in ("accept", "/off", "/memory", "/forget") and text and not text.startswith("/") and not event.media and not event.fwd_from
                 and len(text) <= 1800 and not SECRET.search(text)):
             prior = self.pending.get(uid, [])
             batch = (prior + [text])[-4:]
@@ -222,6 +247,8 @@ class Agent:
         if not user or user.bot or user.deleted or user.is_self or user.id != uid:
             return
         contact = address(user)
+        if restricted(contact):
+            contact = ""
         name = contact if time.monotonic() - self.greeted.get(uid, -3600) > 1800 else ""
         key = str(uid)
         first = key not in self.prefs or (self.ready and self.prefs.get(key) not in (self.offered,self.enabled,"disabled","stop"))
@@ -237,7 +264,26 @@ class Agent:
         casual = simple_chat(text) and not attachment
         intro_only = first and casual
         remember = False
-        if cmd == "/off":
+        identity = identity_reply(text) if not attachment else ""
+        if cmd == "/forget":
+            first = False
+            answer = "Shu chatdagi yordamchi xotirasi tozalandi va saqlash o‘chirildi."
+        elif cmd == "/memory":
+            if self.memory and uid in self.ai:
+                if self.memory.read(uid) is None:
+                    self.history.pop(uid,None)
+                    self.memory.write(uid,[])
+                first = False
+                answer = "Xotira yoqildi. Oxirgi 3 savol-javob shifrlanib saqlanadi. O‘chirish uchun «Xotirani tozala» deb yozing."
+            elif uid not in self.ai:
+                answer = "Avval shu chatda AI uchun ruxsat kerak."
+                first = self.prefs.get(key)!="disabled"
+            else:
+                answer = "Bu rejimda faqat vaqtinchalik xotira mavjud."
+        elif identity:
+            first = False
+            answer = identity
+        elif cmd == "/off":
             answer = "AI o‘chirildi. Barcha avtomatik javoblarni to‘xtatish uchun «Avtojavobni to‘xtat» deb yozing."
         elif cmd == "accept" and self.prefs.get(key)==self.enabled:
             answer = "Rahmat! Endi shu chatda AI javob beradi. Istalgan vaqtda «AIni o‘chir» deb yozishingiz mumkin."
@@ -246,6 +292,9 @@ class Agent:
             if self.prefs.get(key)==self.legacy:
                 first = False
             answer = self.notice if self.ready else "AI hozir mavjud emas. Avtojavobni to‘xtatish uchun /stop yozing."
+            if self.memory:
+                answer += ("\n\n«Xotirani yoq» desangiz, keyingi 3 ta savol-javob shifrlab saqlanadi. "
+                           "«Xotirani tozala» desangiz, saqlangan tarix o‘chadi.")
         elif SECRET.search(text) or len(text)>1800:
             answer = SAFE
         elif getattr(event,"voice",None):
@@ -263,8 +312,8 @@ class Agent:
             if not casual and uid in self.ai and not self.busy.locked() and not event.fwd_from and not event.media:
                 tone = tone_for(contact)
                 async with self.busy:
-                    answer = await asyncio.to_thread(self.model, text, list(self.history[uid]), tone)
-                remember = bool(answer)
+                    answer = await asyncio.to_thread(self.model, text, self.context(uid), tone)
+                remember = bool(answer) and not restricted(answer) and not media.PRIVATE.search(text) and not media.PRIVATE.search(answer)
                 model_text = answer
                 if answer and name and not self.history[uid] and not answer.casefold().startswith(
                         ("salom", "assalom", "va alaykum", "hello", "здрав", name.casefold())):
@@ -273,17 +322,21 @@ class Agent:
             answer = answer or basic(text, name)
             if not first and self.ready and uid not in self.ai and "aniq javob bera olmayman" in answer:
                 answer += " AI yordamidan foydalanish haqida /help orqali bilib olishingiz mumkin."
+        if outgoing(answer) != answer:
+            remember = False
+            first = False
+            answer = PRIVATE
         answer = natural(answer,text if not attachment else "")
         if not answer:
             answer = "Iltimos, savolingizni biroz aniqlashtiring."
         if intro_only:
             if key not in self.prefs:
                 if text.casefold().strip("!. ") in ("hi","hello"):
-                    answer = answer.replace("How can I help?", "I'm the account’s automatic assistant. How can I help?")
+                    answer = answer.replace("How can I help?", IDENTITY + " How can I help?")
                 elif text.casefold().strip("!. ") in ("привет","здравствуйте"):
-                    answer = answer.replace("Чем могу помочь?", "Я автоматический помощник. Чем могу помочь?")
+                    answer = answer.replace("Чем могу помочь?", IDENTITY + " Чем могу помочь?")
                 else:
-                    answer = answer.replace("Marhamat, qanday yordam bera olaman?", "Men avtomatik yordamchiman. Qanday yordam bera olaman?")
+                    answer = answer.replace("Marhamat, qanday yordam bera olaman?", IDENTITY + " Qanday yordam bera olaman?")
         elif first and cmd not in ("accept","/help","/start"):
             answer += "\n\n" + (self.notice if self.ready else "Avtojavobni to‘xtatish uchun /stop yozing.")
         now = time.time()
@@ -309,8 +362,10 @@ class Agent:
         elif not intro_only and first and self.prefs.get(key)!=self.legacy:
             self.prefs[key] = self.offered if self.ready else "basic"
             save(self.state, self.prefs)
-        if remember and uid in self.ai:
+        if remember and uid in self.ai and self.newest.get(uid)==event.id:
             self.history[uid].extend([dict(role="user", content=text), dict(role="assistant", content=model_text)])
+            if self.memory and self.memory.path(uid).exists():
+                self.memory.write(uid,self.history[uid])
 
 
 def available():

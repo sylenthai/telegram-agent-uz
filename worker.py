@@ -9,6 +9,7 @@ from telethon.sessions import StringSession
 
 import agent
 import luna
+from privacy import Memory
 
 
 async def serve(config, stop):
@@ -24,13 +25,24 @@ async def serve(config, stop):
             raise PermissionError()
         client.me_id = me.id
         prefs = agent.load(agent.STATE) if agent.STATE.exists() else {}
-        handler = agent.Agent(client, prefs, True, luna.Luna(config["key"]))
+        memory = None
+        if config.get("memory_key"):
+            memory = Memory(agent.ROOT,bytes.fromhex(config["memory_key"]),me.id)
+            memory.expire()
+            print("Encrypted memory ready")
+        handler = agent.Agent(client, prefs, True, luna.Luna(config["key"]),memory=memory)
         client.add_event_handler(handler.handle, events.NewMessage())
         client.add_event_handler(handler.reaction,events.Raw(agent.types.UpdateMessageReactions))
         print("READY: Telegram connected")
         waiter = asyncio.create_task(stop.wait())
         try:
-            await asyncio.wait([client.disconnected, waiter],return_when=asyncio.FIRST_COMPLETED)
+            while True:
+                done,_ = await asyncio.wait([client.disconnected, waiter],
+                                            timeout=3600, return_when=asyncio.FIRST_COMPLETED)
+                if done:
+                    break
+                if memory:
+                    memory.expire()
         finally:
             waiter.cancel()
     finally:
@@ -49,6 +61,7 @@ async def run():
     if not os.environ.get("RAILWAY_VOLUME_MOUNT_PATH") == "/data":
         raise RuntimeError("Mount Railway volume at /data")
     config = json.loads(raw)
+    config["memory_key"] = os.environ.pop("AGENT_MEMORY_KEY","")
     delay = 5
     while not stop.is_set():
         try:

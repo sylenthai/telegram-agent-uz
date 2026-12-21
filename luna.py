@@ -7,11 +7,12 @@ import time
 from collections import deque
 from types import SimpleNamespace
 
+from privacy import IDENTITY
 from brain import GUIDE, SECRET, acceptable
 
 MODEL = "gpt-5.6-luna"
-NOTICE = ("Men avtomatik yordamchiman. Shu chatdagi matnlar, oxirgi 3 savol-javob va "
-          "tahlil so‘ralgan fayllarni OpenAI orqali qayta ishlashga rozimisiz? "
+NOTICE = (IDENTITY + " Shu chatdagi matnlar, oxirgi 3 savol-javob va "
+          "tahlil so‘ralgan fayllarni tashqi AI xizmati orqali qayta ishlashga rozimisiz? "
           "Rozilik uchun shu xabarga bosh barmoq yuqoriga reaksiyasini qo‘ying "
           "yoki shu xabarni belgilab «Ha» deb javob bering. "
           "Tanlov saqlanadi. Bekor qilish uchun «AIni o‘chir» deb yozing.")

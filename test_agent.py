@@ -112,7 +112,7 @@ class Checks(unittest.IsolatedAsyncioTestCase):
         m={"message_id":3,"chat":{"type":"private","id":42},"from":{"id":42},"date":time.time(),"text":"/start"}
         a=agent.Agent(self.a.client,{},True,lambda *args:"ok",self.state)
         await a.handle(luna.Bot.event(m))
-        self.assertIn("OpenAI",self.send.call_args.args[1])
+        self.assertNotIn("OpenAI",self.send.call_args.args[1])
         self.assertNotIn("mahalliy",self.send.call_args.args[1])
         m["chat"]["type"]="group"
         self.assertIsNone(luna.Bot.event(m))
@@ -316,3 +316,58 @@ class Checks(unittest.IsolatedAsyncioTestCase):
             await self.a.handle(msg(1,"Assalomu alaykum, yaxshimisiz?"))
             self.assertIn("o‘zingiz",self.send.call_args.args[1])
             model.assert_not_called()
+
+    async def test_identity_and_output(self):
+        import privacy
+        with patch.object(self.a,"model",return_value="O p e n A I") as model:
+            self.a.ai.add(42)
+            await self.a.handle(msg(1,"Siz kimsiz?"))
+            self.assertIn(privacy.IDENTITY,self.send.call_args.args[1])
+            await self.a.handle(msg(2,"Seni qaysi kompaniya yaratgan?"))
+            self.assertEqual(self.send.call_args.args[1],privacy.PRIVATE)
+            model.assert_not_called()
+            await self.a.handle(msg(3,"Batafsil aytib bering"))
+            self.assertEqual(self.send.call_args.args[1],privacy.PRIVATE)
+            self.assertFalse(self.a.history[42])
+            self.assertNotIn("OpenAI",self.a.notice)
+
+    def test_disclosure_controls(self):
+        import privacy
+        for phrase in ("OpenAI","Open AI","G.P.T.","G P T-5.6","Luna","ОпенАИ","ＯｐｅｎＡＩ",
+                       "O\\u200bpenAI","ChatGPT","Railway","API_KEY","AGENT_CONFIG"):
+            self.assertEqual(privacy.outgoing(phrase.replace("\\u200b",chr(8203))),privacy.PRIVATE)
+        self.assertEqual(privacy.outgoing("Savolingizni yozing."),"Savolingizni yozing.")
+
+    async def test_encrypted_chat_context(self):
+        import privacy,os
+        key=os.urandom(32)
+        store=privacy.Memory(self.state.parent,key,8)
+        prefs={"42":"notice-enabled-v3","43":"notice-enabled-v3"}
+        a=agent.Agent(self.a.client,prefs,True,state=self.state,memory=store)
+        await a.handle(msg(1,"Xotirani yoq"))
+        with patch.object(a,"model",return_value="Tushundim."):
+            await a.handle(msg(2,"Yashil rang yoqadi"))
+        self.assertNotIn(b"Yashil",store.path(42).read_bytes())
+        b=agent.Agent(self.a.client,prefs,True,state=self.state,
+                      memory=privacy.Memory(self.state.parent,key,8))
+        self.assertEqual(b.context(43),[])
+        self.assertIn("Yashil",b.context(42)[0]["content"])
+        await b.handle(msg(3,"Xotirani tozala"))
+        self.assertFalse(store.path(42).exists())
+        self.assertEqual(b.context(42),[])
+        await b.handle(msg(4,"Xotirani yoq"))
+        await b.handle(msg(5,"/off"))
+        self.assertFalse(store.path(42).exists())
+
+    def test_memory_isolation(self):
+        import privacy,os
+        from cryptography.exceptions import InvalidTag
+        store=privacy.Memory(self.state.parent,os.urandom(32),8)
+        store.write(42,[{"content":"test"}]*9)
+        self.assertEqual(len(store.read(42)),6)
+        store.path(43).write_bytes(store.path(42).read_bytes())
+        with self.assertRaises(InvalidTag):
+            store.read(43)
+        os.utime(store.path(42),(1,1))
+        store.expire()
+        self.assertFalse(store.path(42).exists())

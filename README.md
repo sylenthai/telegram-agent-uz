@@ -53,3 +53,12 @@ Windows hisobingizga kirganingizda TelegramAgentUZ-Luna vazifasi boshlanadi. Uzi
 Birinchi bildirishnomada fayllarni ham qamrab olgan rozilik berilgach, JPEG, PNG, PDF, UTF-8 TXT yoki CSV fayliga izoh qilib savol yozing. Masalan, «Bu jadvalni tahlil qiling». Oldingi faqat matnli ruxsat faylga tatbiq etilmaydi. Ruxsat berishdan oldin yuborilgan faylni qayta yuboring. Ruxsatni bekor qilish uchun «AIni o‘chir» deb yozing. Reaksiya ishlamasa /help yuborib, yangi bildirishnomani belgilab «Ha» deb javob bering.
 
 Limit fayl uchun 4 MiB, TXT va CSV uchun 32 000 bayt. Soatiga bir chat uchun 5, jami 20 ta tahlil urinishi. Fayl mazmuni OpenAI xizmatiga yuboriladi. Agent uni diskka yoki suhbat tarixiga yozmaydi. Tekshiruvlar barcha zararli yoki maxfiy mazmunni aniqlay olmaydi. Shaxsiy hujjatlar, parollar va bank ma’lumotlarini yubormang.
+
+
+## Agentning ismi va xotirasi
+
+Railway muhitidagi AGENT_OWNER yordamchi kimga tegishli ekanini belgilaydi. Ushbu ism suhbatdoshlarga ko‘rinadi. Model va xizmat nomlarini javoblardan cheklash uchun so‘rovga ham, chiquvchi matnga ham filtr qo‘llanadi. Ochiq manba kodida texnik tafsilotlar mavjud.
+
+AGENT_MEMORY_KEY uchun alohida 32 baytli tasodifiy kalitni 64 ta o‘n oltilik belgi ko‘rinishida Railway Variables orqali kiriting. Kalitni repozitoriyga joylamang. Uni almashtirish eski yozuvlarni o‘qib bo‘lmaydigan qiladi.
+
+Railway’da AI yoqilgan chatda «Xotirani yoq» yozilsa, keyingi oxirgi 3 juft AI matnli savol-javobi AES-GCM bilan shifrlangan holda saqlanadi. Fayllar saqlanmaydi. «Xotirani tozala», /off yoki /stop saqlangan kontekstni o‘chiradi. Telegramdagi asl yozishmalar o‘zgarmaydi. 30 kun yangilanmagan yozuvlar ishga tushishda va har soatda tozalanadi. Server boshqaruviga kirish huquqini faqat ishonchli shaxslarga bering.

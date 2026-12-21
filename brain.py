@@ -2,8 +2,9 @@ import http.client
 import json
 import re
 import unicodedata
+from privacy import IDENTITY, RULES, restricted
 
-NOTICE = ("Men avtomatik yordamchiman. Shu chatdagi matnlarni mahalliy AI orqali qayta "
+NOTICE = (IDENTITY + " Shu chatdagi matnlarni mahalliy AI orqali qayta "
           "ishlashga rozimisiz? Shu xabarga bosh barmoq yuqoriga reaksiyasini qo‘ying "
           "yoki shu xabarni belgilab «Ha» deb javob bering. Bekor qilish uchun «AIni o‘chir» deb yozing.")
 SAFE = "Bu masalani akkaunt egasi bilan bevosita hal qilganingiz ma’qul."
@@ -38,7 +39,7 @@ def address(user):
     return parts[0] + suffix
 
 
-GUIDE = """Siz shaxsiy Telegramdagi avtomatik yordamchisiz.
+GUIDE = RULES + """\nSiz shaxsiy Telegramdagi avtomatik yordamchisiz.
 Suhbatdoshning tilida va yozuvida javob bering. O‘zbek tilida doim hurmat bilan sizlang.
 Ism yoki qarindoshlikni taxmin qilmang, murojaatni dastur qo‘shadi.
 Haqoratga bosiq javob bering. Oddiy suhbatdagidek tabiiy, qisqa yozing. Keraksiz kirish, qayta salomlashish,
@@ -66,7 +67,7 @@ def tone_for(name):
 
 
 def acceptable(reply):
-    return (1 < len(reply) <= 500 and not SECRET.search(reply) and "<" not in reply
+    return (1 < len(reply) <= 500 and not restricted(reply) and not SECRET.search(reply) and "<" not in reply
             and not re.search(r"\b(boraman|kelaman|roziman|tasdiqlayman|va.da beraman|"
                               r"yetkazdim|qo.ng.iroq qilaman|sen|senga|seni|ahmoq|tentak)\b",reply,re.I))
 
@@ -118,7 +119,7 @@ def basic(text, name):
     if re.fullmatch(r"(?:mayli|xo.p|hop|ok|tushunarli|ha|yo.q)[.! ]*",body):
         return "Tushundim" + who + "."
     if re.fullmatch(r"(?:kim bu|kimsiz|sen kimsan|botmisiz|bu botmi|siz kimsiz)[?!. ]*",body):
-        return intro + "Men shu akkauntning avtomatik yordamchisiman. Sizga qanday yordam bera olaman?"
+        return intro + IDENTITY + " Sizga qanday yordam bera olaman?"
     if re.fullmatch(r"(?:bir )?(?:savol|iltimos|gap)(?:im)? (?:bor|bor edi)[.!? ]*|savol bersam (?:maylimi|bo.ladimi)[.?! ]*",body):
         return intro + "Marhamat" + who + ", yozavering."
     if re.search(r"\b(alo|bormisiz|shu yerdamisiz|onlaynmisiz|javob berasizmi)\b",body):
