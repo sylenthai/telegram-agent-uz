@@ -10,14 +10,15 @@ from collections import defaultdict, deque
 from pathlib import Path
 
 import luna
-import win32crypt
-import win32event
-import win32api
+if sys.platform == "win32":
+    import win32crypt
+    import win32event
+    import win32api
 from telethon import TelegramClient, events, errors
 from telethon.sessions import StringSession
 from brain import SECRET, SAFE, NOTICE, PREFIX, address, basic, local_ai
 
-ROOT = Path(os.environ["LOCALAPPDATA"]) / "TelegramAgentUZ"
+ROOT = (Path(os.environ["LOCALAPPDATA"]) / "TelegramAgentUZ" if sys.platform=="win32" else Path("/data"))
 VAULT = ROOT / "credentials.bin"
 STATE = ROOT / "prefs.bin"
 logging.disable(logging.CRITICAL)
@@ -26,11 +27,20 @@ logging.disable(logging.CRITICAL)
 def save(path, data):
     path.parent.mkdir(exist_ok=True, parents=True)
     tmp = path.with_suffix(".tmp")
+    if sys.platform != "win32":
+        if path != STATE:
+            raise ValueError("Only preferences may be saved")
+        tmp.write_text(json.dumps(data))
+        tmp.chmod(0o600)
+        tmp.replace(path)
+        return
     tmp.write_bytes(win32crypt.CryptProtectData(json.dumps(data).encode(), None, None, None, None, 1))
     tmp.replace(path)
 
 
 def load(path):
+    if sys.platform != "win32":
+        return json.loads(path.read_text())
     return json.loads(win32crypt.CryptUnprotectData(path.read_bytes(), None, None, None, 1)[1])
 
 

@@ -148,3 +148,16 @@ class Checks(unittest.IsolatedAsyncioTestCase):
             finally:
                 job.cancel()
                 await asyncio.gather(job,return_exceptions=True)
+
+    async def test_railway(self):
+        import worker
+        import railway_setup
+        with patch.object(railway_setup.subprocess,"run",return_value=Obj(returncode=0)) as run:
+            railway_setup.upload({"key":"dummy-private-value"},"p","s","e")
+            self.assertNotIn("dummy-private-value"," ".join(run.call_args.args[0]))
+            self.assertIn("--stdin",run.call_args.args[0])
+        conn=Obj(connect=AsyncMock(),disconnect=AsyncMock(),is_user_authorized=AsyncMock(return_value=False))
+        with patch.object(worker,"TelegramClient",return_value=conn):
+            with self.assertRaises(PermissionError):
+                await worker.serve(dict(session="",app_id=1,secret="test"),asyncio.Event())
+            conn.disconnect.assert_awaited_once()

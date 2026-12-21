@@ -1,5 +1,5 @@
 pyaes==1.6.1
 pyasn1==0.6.5
-pywin32==312
+pywin32==312; sys_platform == "win32"
 rsa==4.9.1
 telethon==1.46.0

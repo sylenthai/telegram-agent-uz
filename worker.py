@@ -1,0 +1,73 @@
+"""Railway worker. No interactive login, HTTP endpoint or credential logging."""
+import asyncio
+import json
+import os
+import signal
+
+from telethon import TelegramClient, events
+from telethon.sessions import StringSession
+
+import agent
+import luna
+
+
+async def serve(config, stop):
+    client = TelegramClient(StringSession(config["session"]), int(config["app_id"]),
+                            config["secret"], device_model="Agent UZ Railway",
+                            flood_sleep_threshold=0)
+    try:
+        await client.connect()
+        if not await client.is_user_authorized():
+            raise PermissionError()
+        me = await client.get_me()
+        if not me or me.bot:
+            raise PermissionError()
+        client.me_id = me.id
+        prefs = agent.load(agent.STATE) if agent.STATE.exists() else {}
+        handler = agent.Agent(client, prefs, True, luna.Luna(config["key"]))
+        client.add_event_handler(handler.handle, events.NewMessage())
+        print("READY: Telegram connected")
+        waiter = asyncio.create_task(stop.wait())
+        try:
+            await asyncio.wait([client.disconnected, waiter],return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            waiter.cancel()
+    finally:
+        await client.disconnect()
+
+
+async def run():
+    os.umask(0o077)
+    stop = asyncio.Event()
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop.set)
+    raw = os.environ.pop("AGENT_CONFIG", "")
+    if not raw:
+        print("WAITING: run railway_setup.py, then redeploy")
+        await stop.wait()
+        return
+    if not os.environ.get("RAILWAY_VOLUME_MOUNT_PATH") == "/data":
+        raise RuntimeError("Mount Railway volume at /data")
+    config = json.loads(raw)
+    delay = 5
+    while not stop.is_set():
+        try:
+            await serve(config, stop)
+            delay = 5
+        except PermissionError:
+            print("LOGIN REQUIRED: refresh Telegram session")
+            await stop.wait()
+        except Exception as exc:
+            print("RETRY:", type(exc).__name__)
+        if not stop.is_set():
+            try:
+                await asyncio.wait_for(stop.wait(), delay)
+            except TimeoutError:
+                delay = min(120, delay * 2)
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(run())
+    except Exception as exc:
+        print("STARTUP ERROR:", type(exc).__name__)
+        raise SystemExit(1) from None

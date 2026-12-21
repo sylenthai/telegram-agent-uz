@@ -14,3 +14,9 @@
 !watch.py
 !CONTROL.cmd
 !install.ps1
+
+!Dockerfile
+!.dockerignore
+!railway.json
+!worker.py
+!railway_setup.py
