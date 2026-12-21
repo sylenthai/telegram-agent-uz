@@ -16,7 +16,7 @@ if sys.platform == "win32":
     import win32api
 from telethon import TelegramClient, events, errors
 from telethon.sessions import StringSession
-from brain import SECRET, SAFE, NOTICE, PREFIX, address, basic, local_ai
+from brain import SECRET, SAFE, NOTICE, PREFIX, address, basic, local_ai, tone_for
 
 ROOT = (Path(os.environ["LOCALAPPDATA"]) / "TelegramAgentUZ" if sys.platform=="win32" else Path("/data"))
 VAULT = ROOT / "credentials.bin"
@@ -60,11 +60,14 @@ class Agent:
         self.sent = defaultdict(deque)
         self.block_until = 0
         self.newest = {}
-        self.busy = asyncio.Lock()
+        self.busy = asyncio.Semaphore(3)
+        self.pending = {}
+        self.greeted = {}
 
     def forget(self, uid):
         self.ai.discard(uid)
         self.history.pop(uid, None)
+        self.pending.pop(uid, None)
 
     async def handle(self, event):
         uid = event.chat_id
@@ -99,6 +102,14 @@ class Agent:
                 save(self.state, self.prefs)
         if self.prefs.get(key) == "stop" or time.time() < self.pause.get(uid, 0):
             return
+        if (text and not text.startswith("/") and not event.media and not event.fwd_from
+                and len(text) <= 1800 and not SECRET.search(text)):
+            prior = self.pending.get(uid, [])
+            batch = (prior + [text])[-4:]
+            self.pending[uid] = batch
+            text = "\n".join(batch)
+        else:
+            self.pending.pop(uid, None)
         job = asyncio.create_task(self.reply(event, uid, text, cmd))
         self.jobs[uid] = job
         try:
@@ -113,13 +124,15 @@ class Agent:
         finally:
             if self.jobs.get(uid) is job:
                 self.jobs.pop(uid, None)
+                self.pending.pop(uid, None)
 
     async def reply(self, event, uid, text, cmd):
         await asyncio.sleep(0.65)
         user = await event.get_sender()
         if not user or user.bot or user.deleted or user.is_self or user.id != uid:
             return
-        name = address(user)
+        contact = address(user)
+        name = contact if time.monotonic() - self.greeted.get(uid, -3600) > 1800 else ""
         key = str(uid)
         first = key not in self.prefs
         remember = False
@@ -137,14 +150,18 @@ class Agent:
         else:
             answer = ""
             if uid in self.ai and not self.busy.locked() and not event.fwd_from and not event.media:
-                tone = "warm and respectful" if name else "formal"
+                tone = tone_for(contact)
                 async with self.busy:
                     answer = await asyncio.to_thread(self.model, text, list(self.history[uid]), tone)
                 remember = bool(answer)
                 model_text = answer
-                if answer and name and not self.history[uid]:
-                    answer = name + ", " + answer
+                if answer and name and not self.history[uid] and not answer.casefold().startswith(
+                        ("salom", "assalom", "va alaykum", "hello", "здрав", name.casefold())):
+                    answer = name + ", " + (answer[0].lower() + answer[1:] if answer.startswith(
+                        ("Siz", "Bu ", "Men ", "Iltimos", "Hozir ", "Avval ", "Agar ")) else answer)
             answer = answer or basic(text, name)
+            if not first and self.ready and uid not in self.ai and "aniq javob bera olmayman" in answer:
+                answer += " AI yordamidan foydalanish haqida /help orqali bilib olishingiz mumkin."
         if first and cmd not in ("/ai","/help","/start"):
             answer += "\n\n" + (self.notice if self.ready else "Avtojavobni to‘xtatish uchun /stop yozing.")
         now = time.time()
@@ -159,6 +176,8 @@ class Agent:
         self.sent[0].append(now)
         await self.client.send_message(await event.get_input_chat(), PREFIX + answer,
                                        parse_mode=None, link_preview=False)
+        if name and name in answer:
+            self.greeted[uid] = time.monotonic()
         if first:
             self.prefs[key] = self.mode if self.ready else "basic"
             save(self.state, self.prefs)

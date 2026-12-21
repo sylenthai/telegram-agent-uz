@@ -7,7 +7,7 @@ from types import SimpleNamespace as Obj
 from unittest.mock import AsyncMock, patch
 
 import agent
-from brain import address, basic, local_ai
+from brain import address, basic, local_ai, acceptable, tone_for
 
 
 def msg(i, text="Salom", uid=42, **kw):
@@ -73,7 +73,7 @@ class Checks(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.a,"model",return_value="Tushunarli.") as model:
             for i,t in enumerate(["/ai","/ai","Savol","parol 123456","/off","Salom"],1):
                 await self.a.handle(msg(i,t))
-            model.assert_called_once_with("Savol",[],"warm and respectful")
+            model.assert_called_once_with("Savol",[],tone_for("Onajon"))
             self.assertNotIn(42,self.a.history)
             self.assertNotIn(42,self.a.ai)
             self.assertIn(agent.SAFE,self.send.call_args_list[3].args[1])
@@ -161,3 +161,38 @@ class Checks(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(PermissionError):
                 await worker.serve(dict(session="",app_id=1,secret="test"),asyncio.Event())
             conn.disconnect.assert_awaited_once()
+
+    def test_titles_and_privacy(self):
+        self.assertEqual(address(Obj(contact=True,first_name="Lola",last_name="Opa")), "Lola opa")
+        self.assertEqual(address(Obj(contact=True,first_name="❤️ Oyijon ❤️")), "Onajon")
+        self.assertEqual(address(Obj(contact=True,first_name="Mijoz Anvar")), "")
+        self.assertNotIn("Lola",tone_for("Lola opa"))
+        self.assertNotEqual(tone_for("Ustoz"),tone_for(""))
+        self.assertNotEqual(tone_for("Dadajon"),tone_for("Ustoz"))
+
+    def test_polite_replies(self):
+        for text in ("Rahmat, ertaga 15:00 da uchrashamizmi?", "Salom, soat 9 da uchrashsak?"):
+            reply = basic(text, "Ali aka")
+            self.assertIn("Ali aka",reply)
+            self.assertIn("tasdiqlay oladi",reply)
+            self.assertNotIn("qaysi vaqt",reply)
+        self.assertIn("qayerdaligini bilmayman", basic("Salom, qayerdasiz?", "Ustoz"))
+        self.assertIn("qaysi vaqt",basic("Uchrashamizmi?",""))
+        self.assertNotIn("qo‘ng‘iroq",basic("Telefon narxi qancha?",""))
+
+    def test_response_filter(self):
+        for bad in ("Men albatta boraman.", "Roziman!", "Sen ahmoq!", "Xabaringizni yetkazdim."):
+            self.assertFalse(acceptable(bad))
+        self.assertTrue(acceptable("Sizga qaysi vaqt qulay?"))
+
+    async def test_context_and_isolation(self):
+        self.a.ai.update([42,43])
+        with patch.object(self.a,"model",return_value="Tushunarli.") as model:
+            await asyncio.gather(self.a.handle(msg(1,"Savolim bor")), self.a.handle(msg(2,"Qanday boshlayman?")))
+            self.assertEqual(model.call_args.args[0],"Savolim bor\nQanday boshlayman?")
+            await self.a.handle(msg(3,"Boshqa savol",uid=43))
+            self.assertEqual(model.call_args.args[1],[])
+            await self.a.handle(msg(4,"Yana bir savol"))
+            self.assertEqual(len(model.call_args.args[1]),2)
+            self.assertNotIn("Onajon",str(model.call_args.args[1]))
+            self.assertNotIn("Onajon",self.send.call_args.args[1])
