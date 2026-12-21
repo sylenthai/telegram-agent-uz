@@ -200,7 +200,7 @@ class Checks(unittest.IsolatedAsyncioTestCase):
     async def test_saved_choice(self):
         a=self.a
         await a.handle(msg(1,"Salom"))
-        self.assertIn("AIga roziman",self.send.call_args.args[1])
+        self.assertNotIn("AIga roziman",self.send.call_args.args[1])
         await a.handle(msg(2,"ha"))
         self.assertNotIn(42,a.ai)
         await a.handle(msg(3,"AIga roziman",fwd_from=True))
@@ -215,3 +215,76 @@ class Checks(unittest.IsolatedAsyncioTestCase):
         await restored.handle(msg(6,"AIni o‘chir"))
         self.assertNotIn(42,restored.ai)
         self.assertEqual(agent.load(self.state)["42"],"disabled")
+
+    def test_emotion(self):
+        from brain import natural
+        self.assertEqual(natural("🤖 Salom! 😊","Salom"),"Salom!")
+        self.assertEqual(natural("Zo‘r! 😂🤣","Hazil qildim"),"Zo‘r! 😂")
+        self.assertEqual(natural("Yaxshi 🎉","Kasal bo‘ldim 😂"),"Yaxshi")
+        self.assertEqual(natural("Tabriklayman! 🎉🎉","Yutdim"),"Tabriklayman! 🎉")
+
+    async def test_reaction(self):
+        from telethon.tl import types
+        self.send.return_value=Obj(id=100)
+        await self.a.handle(msg(1))
+        self.assertNotIn("🤖",self.send.call_args.args[1])
+        await self.a.handle(msg(100,self.send.call_args.args[1],out=True))
+        self.assertFalse(self.a.pause)
+        r=types.MessagePeerReaction(types.PeerUser(9),None,types.ReactionEmoji("👍"))
+        u=types.UpdateMessageReactions(types.PeerUser(42),100,types.MessageReactions([],recent_reactions=[r]))
+        await self.a.reaction(u)
+        self.assertFalse(self.a.ai)
+        r.peer_id=types.PeerUser(42)
+        u.msg_id=99
+        await self.a.reaction(u)
+        self.assertFalse(self.a.ai)
+        u.msg_id=100
+        await self.a.reaction(u)
+        self.assertEqual(self.a.ai,{42})
+        await self.a.handle(msg(101,"/off"))
+        await self.a.reaction(u)
+        self.assertFalse(self.a.ai)
+
+    async def test_direct_reply(self):
+        self.send.return_value=Obj(id=99)
+        await self.a.handle(msg(1))
+        await self.a.handle(msg(2,"Ha",reply_to_msg_id=99))
+        self.assertIn(42,self.a.ai)
+
+    def test_file_checks(self):
+        import media
+        for ext,data in [(".txt",b"password=abc"),(".pdf",b"%PDF-/JavaScript %%EOF"),
+                         (".jpg",b"MZfake"),(".txt",b"X"*33000),(".csv",b"1\x00")]:
+            with self.assertRaises(ValueError):
+                media.payload(ext,data)
+        self.assertEqual(media.payload(".pdf",b"%PDF-1.5\n%%EOF")["type"],"input_file")
+        self.assertEqual(media.payload(".csv",b"a,b\n1,2")["type"],"input_text")
+        self.assertEqual(media.payload(".jpg",b"\xff\xd8\xffabc\xff\xd9")["type"],"input_image")
+
+    async def test_media_permission(self):
+        import luna
+        from unittest.mock import Mock
+        data=b"Qizil va yashil"
+        info=Obj(name="report.txt",size=len(data),mime_type="text/plain")
+        stream=Mock()
+        async def download(*args,**kwargs):
+            stream()
+            yield data
+        self.a.client.iter_download=download
+        self.a.cloud=True
+        def file(i,text):
+            return msg(i,text,document=True,photo=None,voice=None,media=Obj(),file=info)
+        await self.a.handle(file(1,"Tahlil qiling"))
+        stream.assert_not_called()
+        self.a.enable(42)
+        await self.a.handle(file(2,""))
+        stream.assert_not_called()
+        with patch.object(self.a,"model",return_value="Ikki rang.") as model:
+            await self.a.handle(file(3,"Tahlil qiling"))
+            self.assertEqual(model.call_args.args[3]["type"],"input_text")
+            self.assertEqual(self.send.call_args.args[1],"Ikki rang.")
+            info.size=5000000
+            await self.a.handle(file(4,"Tahlil qiling"))
+            stream.assert_called_once()
+            self.assertEqual(model.call_count,1)
+        self.assertFalse(self.a.history)

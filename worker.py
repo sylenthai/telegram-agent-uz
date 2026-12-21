@@ -26,6 +26,7 @@ async def serve(config, stop):
         prefs = agent.load(agent.STATE) if agent.STATE.exists() else {}
         handler = agent.Agent(client, prefs, True, luna.Luna(config["key"]))
         client.add_event_handler(handler.handle, events.NewMessage())
+        client.add_event_handler(handler.reaction,events.Raw(agent.types.UpdateMessageReactions))
         print("READY: Telegram connected")
         waiter = asyncio.create_task(stop.wait())
         try:

@@ -10,10 +10,11 @@ from types import SimpleNamespace
 from brain import GUIDE, SECRET, acceptable
 
 MODEL = "gpt-5.6-luna"
-NOTICE = ("Men avtomatik yordamchiman. «AIga roziman» deb yozsangiz, "
-          "shu chatdagi keyingi matnlaringiz va oxirgi 3 savol-javobni "
-          "OpenAI GPT-5.6 Luna orqali qayta ishlayman. Tanlov saqlanadi. "
-          "Bekor qilish uchun «AIni o‘chir» deb yozing. Maxfiy ma’lumot yubormang.")
+NOTICE = ("Men avtomatik yordamchiman. Shu chatdagi matnlar, oxirgi 3 savol-javob va "
+          "tahlil so‘ralgan fayllarni OpenAI orqali qayta ishlashga rozimisiz? "
+          "Rozilik uchun shu xabarga bosh barmoq yuqoriga reaksiyasini qo‘ying "
+          "yoki shu xabarni belgilab «Ha» deb javob bering. "
+          "Tanlov saqlanadi. Bekor qilish uchun «AIni o‘chir» deb yozing.")
 
 
 class ServiceError(Exception):
@@ -41,17 +42,20 @@ class Luna:
         self.key = key
         self.calls = deque()
 
-    def __call__(self, text, history, tone):
+    def __call__(self, text, history, tone, attachment=None):
         now = time.monotonic()
         while self.calls and self.calls[0] < now - 3600:
             self.calls.popleft()
         if len(self.calls) >= 60 or SECRET.search(text):
             return ""
         self.calls.append(now)
-        data = dict(model=MODEL, store=False, max_output_tokens=220,
+        content = text
+        if attachment:
+            content = [dict(type="input_text",text=text),attachment]
+        data = dict(model=MODEL, store=False, max_output_tokens=400 if attachment else 220,
                     reasoning={"effort":"none"},
                     instructions=GUIDE + "\nOhang: " + tone,
-                    input=[*history,dict(role="user",content=text)])
+                    input=[*history,dict(role="user",content=content)])
         try:
             out = request("api.openai.com", "/v1/responses", data, self.key)
             if out.get("status") != "completed":
@@ -96,8 +100,10 @@ class Bot:
         return result["result"]
 
     async def send_message(self, uid, text, **kwargs):
-        await asyncio.to_thread(self.call, "sendMessage", dict(chat_id=uid,text=text,
+        result = await asyncio.to_thread(self.call, "sendMessage", dict(chat_id=uid,text=text,
                                 link_preview_options={"is_disabled":True}))
+
+        return SimpleNamespace(id=result["message_id"])
 
     @staticmethod
     def event(m):
@@ -113,7 +119,7 @@ class Bot:
             return chat["id"]
         return SimpleNamespace(chat_id=chat["id"],id=m["message_id"],is_private=True,
             date=SimpleNamespace(timestamp=lambda:m["date"]),get_sender=user,get_input_chat=peer,
-            raw_text=m.get("text",""),out=False,via_bot_id=None,fwd_from=m.get("forward_origin"),
+            reply_to_msg_id=m.get("reply_to_message",{}).get("message_id"),raw_text=m.get("text",""),out=False,via_bot_id=None,fwd_from=m.get("forward_origin"),
             media=False,photo=m.get("photo"),document=m.get("document"),voice=m.get("voice"))
 
     async def run(self, agent):
