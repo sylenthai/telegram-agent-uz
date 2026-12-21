@@ -86,6 +86,15 @@ def natural(answer, source):
     return plain + (" "+icon if icon else "")
 
 
+def simple_chat(text):
+    t = text.casefold().strip(" .!?,\n")
+    return bool(re.fullmatch(
+        r"(?:(?:salom|assalomu?\s+(?:alaykum|aleykum|alekom)|привет|здравствуйте|hi|hello)"
+        r"(?:[,.!?\s]+(?:aka|opa|ustoz|qalaysiz|qalesiz|yaxshimisiz|yaxshimisan|ishlar qalay))?"
+        r"|qalaysiz|qalesiz|yaxshimisiz|yaxshimisan|ishlar qalay|(?:katta )?(?:rahmat|raxmat|tashakkur)"
+        r"|arzimaydi|xayr|hayr|ko.rishguncha|tushunarli|mayli|xo.p|hop|ok|ha|yo.q|alo|bormisiz|shu yerdamisiz|savol bersam (?:maylimi|bo.ladimi))",t))
+
+
 def basic(text, name):
     t = text.casefold().translate(str.maketrans("’‘ʻʼ","'" * 4)).strip()
     who = ", " + name if name else ""
@@ -100,12 +109,28 @@ def basic(text, name):
             return name + ", " + sentence[0].lower() + sentence[1:]
         return sentence
 
+    if re.fullmatch(r"(?:salom|assalomu? alaykum)?[ ,!]*(?:aka|opa|ustoz)[.!? ]*",t):
+        return (intro or "Assalomu alaykum" + who + "! ") + "Marhamat, eshitaman."
+    if re.fullmatch(r"(?:xayr|hayr|ko.rishguncha|yaxshi qoling)[.! ]*",body):
+        return "Xayr" + who + "! Kuningiz yaxshi o‘tsin."
+    if body=="arzimaydi":
+        return "Yaxshi kun tilayman" + who + "!"
+    if re.fullmatch(r"(?:mayli|xo.p|hop|ok|tushunarli|ha|yo.q)[.! ]*",body):
+        return "Tushundim" + who + "."
+    if re.fullmatch(r"(?:kim bu|kimsiz|sen kimsan|botmisiz|bu botmi|siz kimsiz)[?!. ]*",body):
+        return intro + "Men shu akkauntning avtomatik yordamchisiman. Sizga qanday yordam bera olaman?"
+    if re.fullmatch(r"(?:bir )?(?:savol|iltimos|gap)(?:im)? (?:bor|bor edi)[.!? ]*|savol bersam (?:maylimi|bo.ladimi)[.?! ]*",body):
+        return intro + "Marhamat" + who + ", yozavering."
+    if re.search(r"\b(alo|bormisiz|shu yerdamisiz|onlaynmisiz|javob berasizmi)\b",body):
+        return intro + "Xabaringiz keldi" + who + ". Nima masalada yozgandingiz?"
     if re.fullmatch(r"(?:ha){2,}[!. ]*|(?:xa){2,}[!. ]*|[😂🤣]+",body):
         return "Kulgingiz yuqumli ekan 😄"
     if re.fullmatch(r"(?:bugun )?tug.ilgan kunim[!. ]*",body):
         return "Tug‘ilgan kuningiz bilan" + who + "! Yilingiz quvonchli o‘tsin 🎉"
-    if not body or re.fullmatch(r"(?:qalaysiz|qalesiz|yaxshimisiz|ishlar qalay)[.?! ]*",body):
-        return (intro or "Assalomu alaykum" + who + "! ") + "Sizga qanday yordam bera olaman?"
+    if body and re.fullmatch(r"(?:qalaysiz|qalesiz|yaxshimisiz|yaxshimisan|ishlar qalay)[.?! ]*",body):
+        return intro + "Rahmat, o‘zingiz yaxshimisiz?"
+    if not body:
+        return intro + "Marhamat, qanday yordam bera olaman?"
     if re.fullmatch(r"(?:katta |ko.p )?(?:rahmat|raxmat|tashakkur)(?: sizga)?[.! 🙏]*",body):
         return "Arzimaydi" + who + "!"
     if re.search(r"\b(uchrash|ko.rishamiz|yig.ilish|majlis)",body):

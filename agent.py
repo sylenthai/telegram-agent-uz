@@ -18,7 +18,7 @@ if sys.platform == "win32":
     import win32api
 from telethon import TelegramClient, events, errors
 from telethon.sessions import StringSession
-from brain import SECRET, SAFE, NOTICE, natural, address, basic, local_ai, tone_for
+from brain import SECRET, SAFE, NOTICE, natural, address, basic, local_ai, tone_for, simple_chat
 
 ROOT = (Path(os.environ["LOCALAPPDATA"]) / "TelegramAgentUZ" if sys.platform=="win32" else Path("/data"))
 VAULT = ROOT / "credentials.bin"
@@ -61,7 +61,6 @@ class Agent:
         self.ai = {int(k) for k,v in prefs.items() if ai_ready and v in (self.enabled,self.legacy) and k.isdigit()}
         self.history = defaultdict(lambda: deque(maxlen=6))
         self.jobs = {}
-        self.pause = {}
         self.sent = defaultdict(deque)
         self.block_until = 0
         self.newest = {}
@@ -105,8 +104,7 @@ class Agent:
             if (isinstance(r.peer_id,types.PeerUser) and r.peer_id.user_id==uid and not r.my
                     and getattr(r.reaction,"emoticon","") == "👍"):
                 self.enable(uid)
-                if time.time() >= self.pause.get(uid,0):
-                    await self.send(uid,self.peers.get(uid,uid),"Rahmat, endi savolingizni yozishingiz mumkin.")
+                await self.send(uid,self.peers.get(uid,uid),"Rahmat, endi savolingizni yozishingiz mumkin.")
                 break
 
     async def analyze(self,event,text,uid):
@@ -156,14 +154,13 @@ class Agent:
         if uid in self.jobs:
             self.jobs.pop(uid).cancel()
         if event.out:
-            self.pause[uid] = time.time() + 600
             self.history.pop(uid, None)
             self.pending.pop(uid, None)
             return
         if event.via_bot_id or getattr(event.media,"ttl_seconds",None) or getattr(event,"noforwards",False):
             return
         text = event.raw_text.strip()
-        if not text and not any(getattr(event,k,None) for k in ("photo","document","voice")):
+        if not text and not event.media and not any(getattr(event,k,None) for k in ("photo","document","voice")):
             return
         cmd = text.casefold() if not event.fwd_from and not event.media else ""
         key = str(uid)
@@ -187,7 +184,7 @@ class Agent:
             if cmd == "/start":
                 self.prefs.pop(key, None)
                 save(self.state, self.prefs)
-        if stale or self.prefs.get(key) == "stop" or time.time() < self.pause.get(uid, 0):
+        if stale or self.prefs.get(key) == "stop":
             return
         quoted = getattr(event,"reply_to_msg_id",None)
         direct = (quoted and quoted == self.offers.get(uid) and phrase in ("ha","yes","да","mayli"))
@@ -221,7 +218,6 @@ class Agent:
                 self.pending.pop(uid, None)
 
     async def reply(self, event, uid, text, cmd):
-        await asyncio.sleep(0.65)
         user = await event.get_sender()
         if not user or user.bot or user.deleted or user.is_self or user.id != uid:
             return
@@ -236,8 +232,10 @@ class Agent:
             first = True
         if time.time()<self.block_until or any(
                 len(self.sent[k])>=limit and self.sent[k][-limit]>time.time()-60
-                for k,limit in ((uid,6),(0,30))):
+                for k,limit in ((uid,15),(0,60))):
             return
+        casual = simple_chat(text) and not attachment
+        intro_only = first and casual
         remember = False
         if cmd == "/off":
             answer = "AI o‘chirildi. Barcha avtomatik javoblarni to‘xtatish uchun «Avtojavobni to‘xtat» deb yozing."
@@ -250,13 +248,19 @@ class Agent:
             answer = self.notice if self.ready else "AI hozir mavjud emas. Avtojavobni to‘xtatish uchun /stop yozing."
         elif SECRET.search(text) or len(text)>1800:
             answer = SAFE
+        elif getattr(event,"voice",None):
+            answer = "Ovozli xabaringiz keldi. Iltimos, asosiy gapni yozib yubora olasizmi?"
+        elif getattr(event,"sticker",None):
+            answer = "Stikeringizni oldim. Nima gaplar?"
+        elif getattr(event,"video",None):
+            answer = "Videoni oldim. Qaysi joyiga e’tibor berish kerakligini yozib yubora olasizmi?"
         elif attachment and self.cloud:
             answer = await self.analyze(event,text,uid)
         elif attachment or not text:
             answer = "Iltimos, mazmunini matn qilib yuboring."
         else:
             answer = ""
-            if uid in self.ai and not self.busy.locked() and not event.fwd_from and not event.media:
+            if not casual and uid in self.ai and not self.busy.locked() and not event.fwd_from and not event.media:
                 tone = tone_for(contact)
                 async with self.busy:
                     answer = await asyncio.to_thread(self.model, text, list(self.history[uid]), tone)
@@ -272,10 +276,18 @@ class Agent:
         answer = natural(answer,text if not attachment else "")
         if not answer:
             answer = "Iltimos, savolingizni biroz aniqlashtiring."
-        if first and cmd not in ("accept","/help","/start"):
+        if intro_only:
+            if key not in self.prefs:
+                if text.casefold().strip("!. ") in ("hi","hello"):
+                    answer = answer.replace("How can I help?", "I'm the account’s automatic assistant. How can I help?")
+                elif text.casefold().strip("!. ") in ("привет","здравствуйте"):
+                    answer = answer.replace("Чем могу помочь?", "Я автоматический помощник. Чем могу помочь?")
+                else:
+                    answer = answer.replace("Marhamat, qanday yordam bera olaman?", "Men avtomatik yordamchiman. Qanday yordam bera olaman?")
+        elif first and cmd not in ("accept","/help","/start"):
             answer += "\n\n" + (self.notice if self.ready else "Avtojavobni to‘xtatish uchun /stop yozing.")
         now = time.time()
-        for bucket, limit in ((self.sent[uid], 6), (self.sent[0], 30)):
+        for bucket, limit in ((self.sent[uid], 15), (self.sent[0], 60)):
             while bucket and bucket[0] <= now - 60:
                 bucket.popleft()
             if len(bucket) >= limit:
@@ -291,7 +303,10 @@ class Agent:
             self.peers[uid]=peer
         if name and name in answer:
             self.greeted[uid] = time.monotonic()
-        if first and self.prefs.get(key)!=self.legacy:
+        if intro_only and key not in self.prefs:
+            self.prefs[key] = "introduced"
+            save(self.state, self.prefs)
+        elif not intro_only and first and self.prefs.get(key)!=self.legacy:
             self.prefs[key] = self.offered if self.ready else "basic"
             save(self.state, self.prefs)
         if remember and uid in self.ai:

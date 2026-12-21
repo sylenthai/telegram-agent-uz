@@ -56,12 +56,15 @@ class Checks(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(agent.load(self.state)["42"],"stop")
 
     async def test_manual(self):
-        job=asyncio.create_task(self.a.handle(msg(1)))
+        pending=msg(1)
+        pending.get_sender=asyncio.Event().wait
+        job=asyncio.create_task(self.a.handle(pending))
         await asyncio.sleep(.02)
         await self.a.handle(msg(2,"Ok",out=True))
         await job
-        await self.a.handle(msg(3))
         self.send.assert_not_called()
+        await self.a.handle(msg(3))
+        self.send.assert_called_once()
 
     async def test_burst(self):
         await asyncio.gather(self.a.handle(msg(1)),self.a.handle(msg(2,"Rahmat")))
@@ -71,14 +74,15 @@ class Checks(unittest.IsolatedAsyncioTestCase):
 
     async def test_consent(self):
         with patch.object(self.a,"model",return_value="Tushunarli.") as model:
-            for i,t in enumerate(["Salom","AIga roziman","Savol","parol 123456","AIni o‘chir","Salom"],1):
+            for i,t in enumerate(["Savol bor","AIga roziman","Savol","parol 123456","AIni o‘chir","Salom"],1):
                 await self.a.handle(msg(i,t))
             model.assert_called_once_with("Savol",[],tone_for("Onajon"))
             self.assertNotIn(42,self.a.history)
             self.assertNotIn(42,self.a.ai)
             self.assertIn(agent.SAFE,self.send.call_args_list[3].args[1])
-            await self.a.handle(msg(7))
-            self.assertEqual(self.send.call_count,6)
+            for i in range(7,18):
+                await self.a.handle(msg(i))
+            self.assertEqual(self.send.call_count,15)
 
     def test_ollama(self):
         with patch("brain.http.client.HTTPConnection") as http:
@@ -199,7 +203,7 @@ class Checks(unittest.IsolatedAsyncioTestCase):
 
     async def test_saved_choice(self):
         a=self.a
-        await a.handle(msg(1,"Salom"))
+        await a.handle(msg(1,"Savol bor"))
         self.assertNotIn("AIga roziman",self.send.call_args.args[1])
         await a.handle(msg(2,"ha"))
         self.assertNotIn(42,a.ai)
@@ -226,10 +230,10 @@ class Checks(unittest.IsolatedAsyncioTestCase):
     async def test_reaction(self):
         from telethon.tl import types
         self.send.return_value=Obj(id=100)
-        await self.a.handle(msg(1))
+        await self.a.handle(msg(1,"Savol bor"))
         self.assertNotIn("🤖",self.send.call_args.args[1])
         await self.a.handle(msg(100,self.send.call_args.args[1],out=True))
-        self.assertFalse(self.a.pause)
+        self.assertNotIn(42,self.a.history)
         r=types.MessagePeerReaction(types.PeerUser(9),None,types.ReactionEmoji("👍"))
         u=types.UpdateMessageReactions(types.PeerUser(42),100,types.MessageReactions([],recent_reactions=[r]))
         await self.a.reaction(u)
@@ -247,7 +251,7 @@ class Checks(unittest.IsolatedAsyncioTestCase):
 
     async def test_direct_reply(self):
         self.send.return_value=Obj(id=99)
-        await self.a.handle(msg(1))
+        await self.a.handle(msg(1,"Savol bor"))
         await self.a.handle(msg(2,"Ha",reply_to_msg_id=99))
         self.assertIn(42,self.a.ai)
 
@@ -288,3 +292,27 @@ class Checks(unittest.IsolatedAsyncioTestCase):
             stream.assert_called_once()
             self.assertEqual(model.call_count,1)
         self.assertFalse(self.a.history)
+
+    async def test_immediate_private(self):
+        for uid,known in [(41,False),(42,True)]:
+            event=msg(1,"Salom",uid=uid)
+            event.get_sender.return_value.contact=known
+            await asyncio.wait_for(self.a.handle(event),timeout=0.4)
+            peer,answer=self.send.call_args.args
+            self.assertEqual(peer,uid)
+            self.assertEqual("Onajon" in answer,known)
+            self.assertIn("alaykum",answer)
+            self.assertNotIn("rozimi",answer)
+            self.assertNotIn("OpenAI",answer)
+            await self.a.handle(msg(2,"Savol bersam bo‘ladimi?",uid=uid))
+            self.assertIn("yozavering",self.send.call_args.args[1])
+            self.assertNotIn(uid,self.a.offers)
+            await self.a.handle(msg(3,"Qaysi tilni o‘rgansam yaxshi?",uid=uid))
+            self.assertIn(uid,self.a.offers)
+
+    async def test_fast_greeting_no_model(self):
+        self.a.ai.add(42)
+        with patch.object(self.a,"model") as model:
+            await self.a.handle(msg(1,"Assalomu alaykum, yaxshimisiz?"))
+            self.assertIn("o‘zingiz",self.send.call_args.args[1])
+            model.assert_not_called()
