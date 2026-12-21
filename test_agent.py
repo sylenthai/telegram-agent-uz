@@ -21,13 +21,13 @@ def msg(i, text="Salom", uid=42, **kw):
 class Checks(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.send = AsyncMock()
-        self.a = agent.Agent(Obj(me_id=8,send_message=self.send), {}, True)
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.state = Path(folder.name)/"prefs.bin"
         p = patch.object(agent,"STATE",self.state)
         p.start()
         self.addCleanup(p.stop)
+        self.a = agent.Agent(Obj(me_id=8,send_message=self.send), {}, True, state=self.state)
 
     def test_names(self):
         self.assertEqual(address(Obj(contact=True,first_name="Ali aka")), "Ali aka")
@@ -70,7 +70,7 @@ class Checks(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Arzimaydi, Onajon",self.send.call_args.args[1])
 
     async def test_consent(self):
-        with patch.object(agent,"local_ai",return_value="Tushunarli.") as model:
+        with patch.object(self.a,"model",return_value="Tushunarli.") as model:
             for i,t in enumerate(["/ai","/ai","Savol","parol 123456","/off","Salom"],1):
                 await self.a.handle(msg(i,t))
             model.assert_called_once_with("Savol",[],"warm and respectful")
@@ -90,3 +90,25 @@ class Checks(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(local_ai("Hi",[],"formal"))
             r.status=503
             self.assertFalse(local_ai("Hi",[],"formal"))
+
+    def test_luna(self):
+        import luna
+        out = {"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"Salom!"}]}]}
+        with patch.object(luna,"request",return_value=out) as req:
+            model=luna.Luna("dummy")
+            self.assertEqual(model("Hi",[],"formal"),"Salom!")
+            data=req.call_args.args[2]
+            self.assertEqual(data["model"],"gpt-5.6-luna")
+            self.assertFalse(data["store"])
+            self.assertFalse(model("parol 1234",[],"formal"))
+            req.assert_called_once()
+
+    async def test_bot(self):
+        import luna
+        m={"message_id":3,"chat":{"type":"private","id":42},"from":{"id":42},"date":time.time(),"text":"/start"}
+        a=agent.Agent(self.a.client,{},True,lambda *args:"ok",self.state)
+        await a.handle(luna.Bot.event(m))
+        self.assertIn("OpenAI",self.send.call_args.args[1])
+        self.assertNotIn("mahalliy",self.send.call_args.args[1])
+        m["chat"]["type"]="group"
+        self.assertIsNone(luna.Bot.event(m))

@@ -2,7 +2,18 @@
 
 Windows 10/11 va Python 3.12 uchun shaxsiy avtojavobchi. Telethon yordamida sizning akkauntingizdan 🤖 belgili javob beradi. BotFather tokeni kerak emas.
 
-## Birinchi ishga tushirish
+## GPT-5.6 Luna bilan ishga tushirish
+
+Avval eski agent oynasini yoping. LUNA.cmd ni oching. [OpenAI API Keys](https://platform.openai.com/api-keys) orqali yangi kalit yarating. Ochiq joyga yuborilgan kalitlarni bekor qiling. Kalitlarni faqat dastur so‘raganida mahalliy oynaga kiriting. Ular yozilayotganda ko‘rinmaydi.
+
+1. Shaxsiy akkaunt uchun 1 ni tanlang. OpenAI kalitini kiriting. Birinchi kirishda [Telegram API](https://my.telegram.org/apps) dan api_id va api_hash, telefon, tasdiqlash kodi hamda 2FA yoqilgan bo‘lsa parol kerak. Saqlangan kontakt ismlari shu rejimda ishlaydi.
+2. Alohida bot uchun 2 ni tanlang. OpenAI kaliti va [BotFather](https://t.me/BotFather) tokenini kiriting. Bu rejim faqat botga yuborilgan shaxsiy xabarlarni oladi. Kontaktlar ro‘yxatini ko‘rmaydi. Boshqa webhook ulangan bo‘lsa ishga tushmaydi.
+
+Birinchi xabarda tushuntirish beriladi. Suhbatdosh /ai yozganidan keyin keyingi oddiy matn va shu chatning oxirgi 3 savol-javobi OpenAI Responses API orqali [gpt-5.6-luna](https://developers.openai.com/api/docs/models/gpt-5.6-luna) modeliga yuboriladi. /off AI ni o‘chiradi. API xarajati sizning hisobingizga tushadi. Har ishga tushirilgan jarayonda soatiga 60 tagacha AI so‘rovi bor. Botga istalgan odam yozishi mumkin. Model javob bermasa oddiy javob ishlaydi.
+
+Kalitlar %LOCALAPPDATA%\TelegramAgentUZ\luna.bin faylida Windows DPAPI bilan himoyalanadi. LUNA.cmd ni qayta ochganda Y kalitlarni almashtiradi, N saqlanganini ishlatadi. LOGOUT.cmd faqat shaxsiy Telegram sessiyasidan chiqaradi. HTTP 401 bo‘lsa kalitni tekshiring, 403 yoki 404 bo‘lsa modelga kirishni tekshiring. Kalitlarni GitHub yoki chatga yozmang.
+
+## Mahalliy Ollama bilan ishga tushirish
 
 1. [Telegram API](https://my.telegram.org/apps) sahifasida API development tools orqali o‘z ilovangizning api_id va api_hash qiymatlarini oling. [Telegram yo‘riqnomasi](https://core.telegram.org/api/obtaining_api_id).
 2. Ixtiyoriy mahalliy AI uchun AI-setup.cmd ni oching. U winget orqali Ollama dasturini o‘rnatadi va qwen3:4b modelini yuklaydi. Bir necha GB internet va disk kerak. Ollama ishlayotgan bo‘lishi kerak. AI bo‘lmasa ham oddiy javoblar ishlaydi.

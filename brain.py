@@ -9,7 +9,7 @@ NOTICE = ("Men avtomatik yordamchiman. Faqat shu chatda /ai dan keyingi "
           "/stop barcha avtomatik javoblarni to‘xtatadi.")
 SAFE = "Bu masalaga akkaunt egasi shaxsan javob berishi kerak."
 PREFIX = "🤖 "
-SECRET = re.compile(r"\d(?:[ -]*\d){3}|https?://|www\.|@|parol|password|token|api.?key|"
+SECRET = re.compile(r"\d(?:[ -]*\d){3}|https?://|www\.|@|parol|password|sk-[a-z0-9_-]{12,}|token|api.?key|"
                     r"tasdiq|(?:\b(?:otp|kod|pin|sms|cvv|karta|pul|qarz|to.lov|"
                     r"money|pay|код|пароль|деньги|login|bank|kalit)\b)", re.I)
 

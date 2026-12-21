@@ -9,6 +9,7 @@ import time
 from collections import defaultdict, deque
 from pathlib import Path
 
+import luna
 import win32crypt
 import win32event
 import win32api
@@ -34,7 +35,11 @@ def load(path):
 
 
 class Agent:
-    def __init__(self, client, prefs, ai_ready):
+    def __init__(self, client, prefs, ai_ready, model=None, state=None):
+        self.state = state or STATE
+        self.model = model or local_ai
+        self.notice = luna.NOTICE if model else NOTICE
+        self.mode = 'luna' if model else 'notice'
         self.client = client
         self.prefs = prefs
         self.ready = ai_ready
@@ -77,11 +82,11 @@ class Agent:
             self.forget(uid)
             if cmd == "/stop":
                 self.prefs[key] = "stop"
-                save(STATE, self.prefs)
+                save(self.state, self.prefs)
                 return
             if cmd == "/start":
                 self.prefs.pop(key, None)
-                save(STATE, self.prefs)
+                save(self.state, self.prefs)
         if self.prefs.get(key) == "stop" or time.time() < self.pause.get(uid, 0):
             return
         job = asyncio.create_task(self.reply(event, uid, text, cmd))
@@ -110,11 +115,11 @@ class Agent:
         remember = False
         if cmd == "/off":
             answer = "AI o‘chirildi. /stop barcha avtomatik javoblarni to‘xtatadi."
-        elif cmd == "/ai" and self.ready and self.prefs.get(key) == "notice":
+        elif cmd == "/ai" and self.ready and self.prefs.get(key) == self.mode:
             self.ai.add(uid)
-            answer = "Shu chat uchun mahalliy AI yoqildi. O‘chirish uchun /off yozing."
+            answer = "Shu chat uchun AI yoqildi. O‘chirish uchun /off yozing."
         elif cmd in ("/ai", "/help", "/start"):
-            answer = NOTICE if self.ready else "AI hozir mavjud emas. Avtojavobni to‘xtatish uchun /stop yozing."
+            answer = self.notice if self.ready else "AI hozir mavjud emas. Avtojavobni to‘xtatish uchun /stop yozing."
         elif SECRET.search(text) or len(text)>1800:
             answer = SAFE
         elif not text:
@@ -124,13 +129,14 @@ class Agent:
             if uid in self.ai and not self.busy.locked() and not event.fwd_from and not event.media:
                 tone = "warm and respectful" if name else "formal"
                 async with self.busy:
-                    answer = await asyncio.to_thread(local_ai, text, list(self.history[uid]), tone)
+                    answer = await asyncio.to_thread(self.model, text, list(self.history[uid]), tone)
                 remember = bool(answer)
+                model_text = answer
                 if answer and name and not self.history[uid]:
                     answer = name + ", " + answer
             answer = answer or basic(text, name)
         if first and cmd not in ("/ai","/help","/start"):
-            answer += "\n\n" + (NOTICE if self.ready else "Avtojavobni to‘xtatish uchun /stop yozing.")
+            answer += "\n\n" + (self.notice if self.ready else "Avtojavobni to‘xtatish uchun /stop yozing.")
         now = time.time()
         for bucket, limit in ((self.sent[uid], 6), (self.sent[0], 30)):
             while bucket and bucket[0] <= now - 60:
@@ -144,10 +150,10 @@ class Agent:
         await self.client.send_message(await event.get_input_chat(), PREFIX + answer,
                                        parse_mode=None, link_preview=False)
         if first:
-            self.prefs[key] = "notice" if self.ready else "basic"
-            save(STATE, self.prefs)
+            self.prefs[key] = self.mode if self.ready else "basic"
+            save(self.state, self.prefs)
         if remember and uid in self.ai:
-            self.history[uid].extend([dict(role="user", content=text), dict(role="assistant", content=answer)])
+            self.history[uid].extend([dict(role="user", content=text), dict(role="assistant", content=model_text)])
 
 
 def available():
@@ -163,6 +169,15 @@ def available():
 
 
 async def main():
+    model = None
+    if "--luna" in sys.argv:
+        bot = luna.Bot() if "--bot" in sys.argv else None
+        model = luna.configure(ROOT, load, save, bot, "--reset" in sys.argv)
+        if bot:
+            path = ROOT / f"bot-{bot.me_id}.bin"
+            prefs = load(path) if path.exists() else {}
+            await bot.run(Agent(bot, prefs, True, model, path))
+            return
     if "--logout" in sys.argv and not VAULT.exists():
         print("Sessiya mavjud emas.")
         return
@@ -192,12 +207,12 @@ async def main():
         save(VAULT, config)
         client.me_id = me.id
         prefs = load(STATE) if STATE.exists() else {}
-        ready = available()
+        ready = bool(model) or available()
         if ready:
-            prefs = {k:v for k,v in prefs.items() if v!="basic"}
-        agent = Agent(client, prefs, ready)
+            prefs = {k:v for k,v in prefs.items() if v in ("stop", "luna" if model else "notice")}
+        agent = Agent(client, prefs, ready, model)
         client.add_event_handler(agent.handle, events.NewMessage())
-        print("Agent faol. To‘xtatish: Ctrl+C. Mahalliy AI:", "tayyor" if ready else "o‘chiq")
+        print("Agent faol. To‘xtatish: Ctrl+C. AI:", luna.MODEL if model else "mahalliy", "tayyor" if ready else "o‘chiq")
         await client.run_until_disconnected()
     finally:
         await client.disconnect()
@@ -209,6 +224,8 @@ if __name__ == "__main__":
         sys.exit("Agent allaqachon ishlayapti.")
     try:
         asyncio.run(main())
+    except luna.ServiceError as exc:
+        sys.exit(str(exc))
     except KeyboardInterrupt:
         pass
     except Exception as error:
