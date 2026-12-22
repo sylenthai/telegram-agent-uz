@@ -1,6 +1,6 @@
 """Short conversational turns that do not need a remote model."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import re
 import heapq
 from difflib import SequenceMatcher
@@ -95,10 +95,19 @@ class Chat:
     last_answer: str = ""
     prev_answer: str = ""
     reacted: float = -3600
+    preferences: dict = field(default_factory=dict)
+    proposal: str = ""
+
+    def active_preferences(self):
+        # Expire each field independently, even if the conversation stays active.
+        now = time.time()
+        self.preferences = {k: pair for k, pair in self.preferences.items() if pair[1] > now}
+        return {k: v for k, (v, _) in self.preferences.items()}
 
     def fresh(self, keep_alias=False):
         if time.monotonic() - self.touched > 1200:
             self.topic = ""
+            self.proposal = ""
             self.last_answer = self.prev_answer = ""
             if not keep_alias:
                 self.alias = ""
@@ -517,3 +526,232 @@ def conversational(text):
     if body in {"nima uchun", "nega", "nimaga", "nega unday", "tushunmadim"}:
         return "Qaysi gapimni tushuntiray?"
     return ""
+
+
+# Non-model replies for private conversations. Only these bounded, structured values
+# are kept. No Telegram text or previous answers are passed from here to a model.
+LANGUAGES = {
+    "ingliz": "Ingliz",
+    "rus": "Rus",
+    "nemis": "Nemis",
+    "fransuz": "Fransuz",
+    "turk": "Turk",
+    "koreys": "Koreys",
+    "yapon": "Yapon",
+    "arab": "Arab",
+    "xitoy": "Xitoy",
+    "ispan": "Ispan",
+    "o'zbek": "O‘zbek",
+}
+COLORS = {
+    "qizil",
+    "ko'k",
+    "qora",
+    "oq",
+    "binafsha",
+    "yashil",
+    "sariq",
+    "pushti",
+    "moviy",
+    "kulrang",
+    "jigarrang",
+    "havorang",
+    "zangori",
+    "to'q sariq",
+}
+DAYS = r"bugun|ertaga|indin|dushanba|seshanba|chorshanba|payshanba|juma|shanba|yakshanba"
+TIME = re.compile(
+    r"(?<![\d:])\b(?:soat\s+([01]?\d|2[0-3])(?::([0-5]\d))?|([01]?\d|2[0-3]):([0-5]\d))(?:da|ga)?\b(?!:)"
+)
+PROFILE = {
+    "kasb": (r"\b(?:kasbingiz|kasbi nima|nima ish (?:qilasiz|qiladi)|kim bo'lib ishlay)", "Kasbi"),
+    "ish vaqti": (r"\b(?:ish vaqt|ish soat|qachon ishlay|soat nech\w* ishlay)", "Ish vaqti"),
+    "shahar": (
+        r"\b(?:qayerdansiz|qaysi shahar(?:da|dan)siz|qaysi shaharda yashay|qayerda yashay)",
+        "Shahri",
+    ),
+    "til": (r"\b(?:qaysi|qanday) til\w* (?:bilasiz|biladi|gaplash)", "Biladigan tillari"),
+    "xizmat": (r"\b(?:qanday xizmat|qaysi xizmat|xizmatlaringiz|nima bilan shug'ullan)", "Xizmatlari"),
+    "qiziqish": (r"\b(?:qiziqishlaringiz|hobbiyingiz|nimaga qiziqasiz)", "Qiziqishlari"),
+}
+
+
+def public_answers(body, profile):
+    answers = []
+    for key, (pattern, title) in PROFILE.items():
+        if profile.get(key) and re.search(pattern, body):
+            answers.append(f"{title} — {profile[key].rstrip('.')}.")
+    return " ".join(answers)
+
+
+def study_plan(language, minutes):
+    if not minutes:
+        return f"{language} tilini mashq qilish uchun kuniga necha daqiqa ajrata olasiz?"
+    review = max(1, minutes // 4)
+    new = minutes // 2
+    practice = minutes - review - new
+    return (
+        f"{language} tili uchun {minutes} daqiqani uchga bo‘ling. "
+        f"Avval {review} daqiqa kechagi so‘zlarni yoddan ayting. "
+        f"Keyingi {new} daqiqada kundalik hayotdan bitta vaziyat tanlang va unga mos ikkita yangi iborani o‘rganing. "
+        f"Qolgan {practice} daqiqada shu iboralar bilan kichik suhbat tuzib, ovoz chiqarib ayting."
+    )
+
+
+def local_details(text, chat, profile, remember=True):
+    """Handle common follow-ups without an AI request, a permission prompt or a raw transcript."""
+    s = normalize(text)
+    greeting = HELLO.match(s)
+    if greeting:
+        s = s[greeting.end() :].strip()
+    public = public_answers(s, profile)
+    if public:
+        return Turn(public, "profile")
+    if chat.topic == "profile" and s in {"yana", "yana nima", "batafsil", "batafsilroq"}:
+        return Turn("Ish vaqti, xizmatlari yoki kasbi haqida so‘ramoqchimisiz?", "profile")
+    if len(text) > 1500:
+        return Turn()
+    facts = chat.active_preferences() if remember else {}
+    updated = {}
+    for sentence in re.split(r"[.!?,\n]+", text):
+        line = normalize(sentence)
+        line = re.sub(r"^(?:salom |yo'q |yoq |aslida |endi |eslab qol |eslab qoling )+", "", line)
+        language = re.fullmatch(
+            r"(?:men )?([a-z']+) (?:tili(?:ni|dan)? )?(?:o'rgan(?:yapman|ayapman|moqchiman|aman)|o'qiyapman)(?: reja tuz(?:ib ber)?)?",
+            line,
+        )
+        if language and language[1] in LANGUAGES:
+            updated["language"] = LANGUAGES[language[1]]
+        color = re.fullmatch(
+            r"(?:mening )?(?:sevimli|yoqtirgan) rangim ([a-z' ]{2,15})", line
+        ) or re.fullmatch(
+            r"(?:men |menga )?([a-z' ]{2,15}) (?:rangni (?:yoqtiraman|yaxshi ko'raman)|rang yoqadi)",
+            line,
+        )
+        if color and color[1] in COLORS:
+            updated["color"] = color[1].replace("'", "‘")
+        minutes = re.fullmatch(
+            r"(?:men )?(?:(?:har kuni|kuniga) )?(?:faqat )?(\d{1,3}) (?:daqiqa|minut)(?:m bor| vaqtim bor| ajrataman| ajrata olaman| bo'lsin)?",
+            line,
+        )
+        if (
+            minutes
+            and 4 <= int(minutes[1]) <= 480
+            and (chat.topic == "study" or updated.get("language"))
+        ):
+            updated["minutes"] = int(minutes[1])
+    if updated.get("language") and updated["language"] != facts.get("language"):
+        facts.pop("minutes", None)
+        if remember:
+            chat.preferences.pop("minutes", None)
+    if remember:
+        for key, value in updated.items():
+            chat.preferences[key] = [value, time.time() + 7 * 86400]
+    facts.update(updated)
+    language = facts.get("language")
+    minutes = facts.get("minutes")
+    if s in {
+        "men haqimda nima bilasiz",
+        "men haqimda nima bilasan",
+        "nimalarni eslab qolding",
+        "nimalarni eslab qoldingiz",
+        "nimalarni eslaysiz",
+        "meni eslaysizmi",
+        "meni eslaysanmi",
+    }:
+        saved = []
+        if remember and chat.alias:
+            saved.append(f"Sizni {chat.alias} deb chaqiraman.")
+        if language:
+            saved.append(f"{language} tilini o‘rganayotganingizni aytgandingiz.")
+            if minutes:
+                saved.append(f"Bunga kuniga {minutes} daqiqa ajratasiz.")
+        if facts.get("color"):
+            saved.append(f"Yoqtirgan rangingiz {facts['color']}.")
+        if remember and chat.proposal:
+            saved.append(f"Uchrashuv uchun {chat.proposal} deb taklif qilgandingiz.")
+        return Turn(
+            " ".join(saved) or "Bu suhbatda siz haqingizda eslab qolgan ma’lumotim yo‘q.", "recall"
+        )
+    if "color" in updated:
+        return Turn(f"Demak, sevimli rangingiz {updated['color']} ekan.", "choice")
+    if "rang" in s and re.search(
+        r"qaysi rangni (?:yoqtiraman|yaxshi ko'raman|aytgan)|rangim (?:nima|qaysi|qanday)|rangimni esla",
+        s,
+    ):
+        if facts.get("color"):
+            return Turn(f"Sevimli rangingiz {facts['color']} deb aytgandingiz.", "choice")
+        return Turn("Qaysi rangni yoqtirishingizni hali bilmayman.", "choice")
+    if language and (
+        re.search(r"qaysi til\w* (?:o'rgan(?!sam)|o'qi|ayt|tanla)", s)
+        or re.search(r"(?:necha|qancha) (?:daqiqa|minut|vaqt) (?:ajrata|degand|aytgan)", s)
+    ):
+        suffix = f" Kuniga {minutes} daqiqa ajratishingizni ham aytgandingiz." if minutes else ""
+        return Turn(f"{language} tilini aytgandingiz." + suffix, "study")
+    if language and (
+        updated
+        or re.search(r"\b(?:dars reja|tilni qanday o'rgan)", s)
+        or (chat.topic == "study" and "reja tuz" in s)
+        or (
+            chat.topic == "study"
+            and s in {"qanday", "masalan", "batafsil", "qanday boshlayman", "davom et"}
+        )
+    ):
+        if chat.topic == "study" and not updated and s in {"masalan", "davom et", "batafsil"}:
+            return Turn(
+                "Masalan, do‘konda xarid qilishni mashq qiling. Avval mahsulot narxini so‘rang, keyin sotuvchining javobini ham o‘zingiz ayting. Ertasi kuni yozuvga qaramasdan ikkala gapni takrorlang.",
+                "study",
+            )
+        return Turn(study_plan(language, minutes), "study")
+    if re.search(r"\b(?:qaysi tilni o'rgansam|qanday til o'rgansam)", s):
+        return Turn(
+            "Bu maqsadingizga bog‘liq. Dasturlash va xalqaro kurslar uchun ingliz tili foydali. Boshqa davlatda ishlash yoki o‘qishni rejalashtirsangiz, o‘sha yerda talab qilinadigan tildan boshlang.",
+            "study",
+        )
+    if re.search(
+        r"\b(?:soat nech\w*|qaysi vaqt\w*|vaqtni|uchrashuv\w*|qachon uchrash\w*)\b", s
+    ) and re.search(r"degandim|taklif qilgan|aytgan|eslay|edi\b|esing", s):
+        if remember and chat.proposal:
+            return Turn(
+                f"Siz {chat.proposal} deb taklif qilgandingiz. Uchrashuvni men tasdiqlay olmayman.",
+                "meeting",
+            )
+        return Turn("Uchrashuv uchun avval aytgan vaqtingiz menda yo‘q. Qaysi vaqt qulay?", "meeting")
+    meeting = re.search(r"\b(?:uchrash|ko'rishamiz|yig'ilish|majlis)", s)
+    clock = next(reversed(list(TIME.finditer(text.casefold()))), None)
+    if (meeting or chat.topic == "meeting") and re.search(
+        r"\b(?:bekor qil\w*|bekor bo'ldi|uchrashmaymiz)\b", s
+    ):
+        if remember:
+            chat.proposal = ""
+        return Turn("Avvalgi vaqtni endi taklif sifatida hisobga olmayman.", "chat")
+    if meeting or (chat.topic == "meeting" and clock):
+        if clock:
+            day = re.findall(rf"\b({DAYS})(?:ga| kuni)?\b", s)
+            if not day and remember and not meeting:
+                day = re.findall(rf"^({DAYS})\b", chat.proposal)
+            h, m = int(clock[1] or clock[3]), int(clock[2] or clock[4] or 0)
+            when = (day[-1] + " " if day else "") + f"soat {h:02d}:{m:02d}"
+            if remember:
+                chat.proposal = when
+            return Turn(
+                f"Taklifingizni tushundim, {when}. Bu vaqt mosligini faqat o‘zlari tasdiqlay oladi.",
+                "meeting",
+            )
+        if remember:
+            chat.proposal = ""
+        return Turn(
+            "Uchrashuv uchun qaysi kun va soat sizga qulay? Men u kishining nomidan tasdiqlay olmayman.",
+            "meeting",
+        )
+    # Resolve several independent short calculations in a single message.
+    pieces = [
+        part.strip() for part in re.split(r"[?!\n;]+", text) if part.strip() and not simple_chat(part)
+    ]
+    if 1 <= len(pieces) <= 10:
+        numbers = [calculate(piece) for piece in pieces]
+        if all(numbers):
+            if len(numbers) == 1:
+                return Turn(numbers[0], "math")
+            return Turn("\n".join(f"{i}. {n}" for i, n in enumerate(numbers, 1)), "math")
+    return Turn()

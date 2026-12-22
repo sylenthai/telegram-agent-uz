@@ -425,3 +425,141 @@ class Reliability(unittest.IsolatedAsyncioTestCase):
         expected = "1. Takrorlash (2 daqiqa).\n\nborrow — qarz olmoq. 2**3 + 4*5."
         self.assertEqual(agent.natural(answer, "Reja tuz"), expected)
         self.assertEqual(agent.natural(answer, "Markdown yoz"), answer)
+
+    async def test_automatic_private_replies_for_new_and_saved_contacts(self):
+        for known, uid, language, minutes in [(False, 51, "Ingliz", 20), (True, 52, "Nemis", 40)]:
+            for i, text in enumerate(
+                [f"Men {language.lower()} tilini o‘rganyapman.", f"Kuniga {minutes} daqiqa ajrataman."],
+                1,
+            ):
+                event = msg(i, text, uid=uid)
+                event.get_sender.return_value.contact = known
+                await self.a.handle(event)
+                peer, reply = self.client.send_message.call_args.args
+                self.assertEqual(peer, uid)
+                self.assertNotIn("/help", reply)
+                self.assertFalse(agent.permission_prompt(reply))
+            self.assertIn(language, reply)
+            self.assertIn(f"{minutes} daqiqa", reply)
+            self.assertIn("suhbat", reply)
+            self.assertEqual(list(self.memory.entries(uid, full=True)), [])
+            self.assertNotIn(uid, self.a.ai)
+            choices = self.memory.path(uid).with_suffix(".choices")
+            self.assertNotIn(language.encode(), choices.read_bytes())
+            self.assertFalse(self.memory.path(uid).exists())
+        b = self.restart()
+        await b.handle(msg(3, "Qaysi tilni o‘rganyapman?", uid=51))
+        answer = self.client.send_message.call_args.args[1]
+        self.assertIn("Ingliz", answer)
+        self.assertIn("20 daqiqa", answer)
+        self.assertNotIn("Nemis", answer)
+        await b.handle(msg(4, "Endi 10 daqiqa bo‘lsin", uid=51))
+        answer = self.client.send_message.call_args.args[1]
+        self.assertIn("10 daqiqa", answer)
+        self.assertNotIn("20 daqiqa", answer)
+        self.model.assert_not_called()
+
+    async def test_automatic_preferences_expire_and_respect_forget(self):
+        for uid in [53, 54]:
+            await self.a.handle(msg(1, "Sevimli rangim yashil", uid=uid))
+            await self.a.handle(msg(2, "Sevimli rangim ko‘k", uid=uid))
+        await self.a.handle(msg(3, "Mening sevimli rangim qaysi?", uid=53))
+        self.assertIn("ko‘k", self.client.send_message.call_args.args[1])
+        await self.a.handle(msg(4, "Xotirani tozala", uid=53))
+        self.assertFalse(self.memory.path(53).with_suffix(".choices").exists())
+        await self.a.handle(msg(5, "Sevimli rangim qizil", uid=53))
+        await self.a.handle(msg(6, "Mening sevimli rangim qaysi?", uid=53))
+        self.assertNotIn("qizil", self.client.send_message.call_args.args[1])
+        self.assertFalse(self.memory.path(53).with_suffix(".choices").exists())
+        with patch("dialogue.time.time", return_value=time.time() + 8 * 86400):
+            self.assertEqual(self.a.chats[54].active_preferences(), {})
+            self.memory.expire()
+            self.assertFalse(self.memory.path(54).with_suffix(".choices").exists())
+        self.model.assert_not_called()
+
+    async def test_automatic_meeting_recall_is_only_a_proposal(self):
+        await self.a.handle(msg(1, "Ertaga soat 15:30 da uchrashamizmi?", uid=55))
+        await self.a.handle(msg(2, "Yo‘q, ertaga soat 16:00 da.", uid=55))
+        b = self.restart()
+        for uid in [55, 56]:
+            await b.handle(msg(3, "Soat nechada degandim?", uid=uid))
+            answer = self.client.send_message.call_args.args[1]
+            if uid == 55:
+                self.assertIn("16:00", answer)
+                self.assertIn("tasdiqlay olmayman", answer)
+            else:
+                self.assertNotIn("16:00", answer)
+            self.assertNotIn("15:30", answer)
+        self.model.assert_not_called()
+
+    async def test_no_flow_from_default_memory_to_model(self):
+        await self.a.handle(msg(1, "Sevimli rangim binafsha.", uid=57))
+        await self.a.handle(msg(2, "/avto", uid=57))
+        await self.a.handle(msg(3, "Ha", uid=57, reply_to_msg_id=555))
+        self.assertIn(57, self.a.full)
+        await self.a.handle(msg(4, "Kitob tavsiya qiling", uid=57))
+        self.model.assert_called_once()
+        self.assertNotIn("binafsha", str(self.model.call_args))
+        self.assertNotIn("binafsha", str(list(self.memory.entries(57, full=True))))
+
+    async def test_public_profile_only_answers_relevant_fields_and_multiple_questions(self):
+        self.a.profile = {
+            "kasb": "Dasturchi",
+            "ish vaqti": "09:00 dan 18:00 gacha",
+            "shahar": "Samarqand",
+            "style": "erkin",
+        }
+        await self.a.handle(msg(1, "Salom, nima ish qilasiz? Ish vaqtingiz qanday?", uid=58))
+        answer = self.client.send_message.call_args.args[1]
+        self.assertIn("Dasturchi", answer)
+        self.assertIn("18:00", answer)
+        self.assertNotIn("Samarqand", answer)
+        self.assertNotIn("erkin", answer)
+        await self.a.handle(msg(2, "Salom! Yaxshimisiz? 2+3? 8 karra 7?", uid=58))
+        answer = self.client.send_message.call_args.args[1]
+        self.assertIn("5.", answer)
+        self.assertIn("56.", answer)
+        self.model.assert_not_called()
+
+    async def test_no_unsolicited_notice_or_storage_after_disable(self):
+        for i, text in enumerate(
+            ["/off", "Men nemis tilini o‘rganyapman.", "Kuniga 20 daqiqa", "Qaysi tilni o‘rganyapman?"],
+            1,
+        ):
+            await self.a.handle(msg(i, text, uid=59))
+        self.assertNotIn("Nemis", self.client.send_message.call_args.args[1])
+        self.assertNotIn(59, self.a.chats)
+        self.assertFalse(self.memory.path(59).with_suffix(".choices").exists())
+        self.assertFalse(self.memory.path(59).with_suffix(".topic").exists())
+        self.assertNotIn(59, self.a.offers)
+        self.model.assert_not_called()
+
+    async def test_meeting_correction_then_cancel(self):
+        await self.a.handle(msg(1, "Juma soat 14:00 da uchrashamizmi? Yo‘q, soat 16:30 da.", uid=61))
+        self.assertIn("juma soat 16:30", self.client.send_message.call_args.args[1])
+        await self.a.handle(msg(2, "Uchrashuv bekor bo‘ldi", uid=61))
+        await self.a.handle(msg(3, "Soat nechada degandim?", uid=61))
+        self.assertNotIn("16:30", self.client.send_message.call_args.args[1])
+        await self.a.handle(msg(4, "Soat 10:87 da uchrashamizmi?", uid=61))
+        self.assertFalse(self.a.chats[61].proposal)
+        self.model.assert_not_called()
+
+    async def test_default_memory_summary_is_private_and_limited(self):
+        for i, text in enumerate(
+            [
+                "Meni Aziza deb chaqir",
+                "Men nemis tilini o‘rganyapman, kuniga 25 daqiqa ajrataman.",
+                "Menga yashil rang yoqadi.",
+                "Men haqimda nima bilasiz?",
+            ],
+            1,
+        ):
+            await self.a.handle(msg(i, text, uid=62))
+        summary = self.client.send_message.call_args.args[1]
+        for word in ["Aziza", "Nemis", "25 daqiqa", "yashil"]:
+            self.assertIn(word, summary)
+        await self.a.handle(msg(5, "Men haqimda nima bilasiz?", uid=63))
+        self.assertNotIn("Aziza", self.client.send_message.call_args.args[1])
+        await self.a.handle(msg(6, "Men rus tilini o‘rganyapman.", uid=62))
+        self.assertNotIn("25 daqiqa", self.client.send_message.call_args.args[1])
+        self.model.assert_not_called()

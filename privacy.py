@@ -216,6 +216,7 @@ class Memory:
                 db.execute("DELETE FROM transcript WHERE uid=?", (uid,))
         self.path(uid).unlink(missing_ok=True)
         self.path(uid).with_suffix(".topic").unlink(missing_ok=True)
+        self.path(uid).with_suffix(".choices").unlink(missing_ok=True)
 
     def write(self, uid, history, *, extended=False, alias=""):
         # Legacy lists retain their original, smaller scope until explicitly upgraded.
@@ -227,9 +228,22 @@ class Memory:
 
     def save_topic(self, uid, chat):
         # Keep only context needed to route a follow-up. Never store message bodies here.
-        self._seal(self.path(uid).with_suffix(".topic"), {"topic": chat.topic, "alias": chat.alias})
+        self._seal(
+            self.path(uid).with_suffix(".topic"),
+            {"topic": chat.topic, "alias": chat.alias, "proposal": chat.proposal},
+        )
+        choices = self.path(uid).with_suffix(".choices")
+        if chat.active_preferences():
+            self._seal(choices, chat.preferences)
+        else:
+            choices.unlink(missing_ok=True)
 
     def restore_topic(self, uid, chat):
+        choices = self.path(uid).with_suffix(".choices")
+        if choices.exists():
+            chat.preferences = self._open(choices)
+            if not chat.active_preferences():
+                choices.unlink(missing_ok=True)
         path = self.path(uid).with_suffix(".topic")
         if not path.exists():
             return
@@ -240,6 +254,7 @@ class Memory:
         data = self._open(path)
         chat.topic = data["topic"]
         chat.alias = data["alias"]
+        chat.proposal = data.get("proposal", "")
         chat.touched = time.monotonic() - age
 
     def _seal(self, path, record):
@@ -281,6 +296,9 @@ class Memory:
                 db.execute("DELETE FROM history WHERE stamp<=?", (int(time.time()) - 30 * 86400,))
         for path in self.folder.glob("*.topic"):
             if path.stat().st_mtime < time.time() - 1200:
+                path.unlink(missing_ok=True)
+        for path in self.folder.glob("*.choices"):
+            if path.stat().st_mtime < time.time() - 7 * 86400:
                 path.unlink(missing_ok=True)
         for path in self.folder.glob("*.bin"):
             if path.stat().st_mtime < time.time() - 30 * 86400:

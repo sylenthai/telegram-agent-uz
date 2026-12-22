@@ -17,6 +17,7 @@ from privacy import PRIVATE, identity_reply, outgoing, restricted
 from telethon.tl import types, functions
 from dialogue import (
     conversational,
+    local_details,
     recall_locally,
     select_history,
     message_pair,
@@ -366,7 +367,12 @@ class Agent:
             self.memory.clear(uid)
 
     def restore(self, uid):
-        if self.memory and uid not in self.topic_loaded and not self.prefs.get(f"no-memory:{uid}"):
+        if (
+            self.memory
+            and uid not in self.topic_loaded
+            and self.prefs.get(str(uid)) not in ("disabled", "stop")
+            and not self.prefs.get(f"no-memory:{uid}")
+        ):
             self.topic_loaded.add(uid)
             try:
                 self.memory.restore_topic(uid, self.chats[uid])
@@ -1108,8 +1114,16 @@ class Agent:
             elif attachment or not text:
                 answer = "Matnini yubora olasizmi?"
             else:
-                if plain and not self.prefs.get(f"no-memory:{uid}"):
+                local_memory = not self.prefs.get(f"no-memory:{uid}") and state not in (
+                    "disabled",
+                    "stop",
+                )
+                if plain and local_memory:
                     answer = self.remember_choice(uid, chat, text)
+                if plain and not ai_on and not answer and not text.startswith("/"):
+                    local = local_details(text, chat, self.profile, remember=local_memory)
+                    if local.answer:
+                        answer, topic = local.answer, local.topic
                 turn = local_turn(
                     text, name, chat.topic, self.cloud, ai_on and bool(self.history.get(uid))
                 )
@@ -1175,6 +1189,10 @@ class Agent:
                             bool(answer) and not restricted(answer) and not media.PRIVATE.search(answer)
                         )
                         topic = turn.topic or "answer"
+                    if not answer and ai_on and plain:
+                        local = local_details(text, chat, self.profile, remember=False)
+                        if local.answer:
+                            answer, topic = local.answer, local.topic
                     if not answer:
                         answer = (
                             calculate(text)
@@ -1235,7 +1253,7 @@ class Agent:
         self.mark_delivered(uid, event.id)
         if self.newest.get(uid) != event.id:
             return
-        if self.prefs.get(f"no-memory:{uid}") or cmd == "/off":
+        if self.prefs.get(f"no-memory:{uid}") or cmd == "/off" or state == "disabled":
             self.chats.pop(uid, None)
         else:
             chat.advance(topic)

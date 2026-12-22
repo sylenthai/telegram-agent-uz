@@ -67,7 +67,9 @@ Railway’da xotira yoqilganda chat sozlamalari ham akkaunt bo‘yicha ajratilib
 
 AGENT_MEMORY_KEY uchun alohida 32 baytli tasodifiy kalitni 64 ta o‘n oltilik belgi ko‘rinishida Railway Variables orqali kiriting. Kalitni repozitoriyga joylamang. Uni almashtirish eski yozuvlarni o‘qib bo‘lmaydigan qiladi.
 
-Har bir shaxsiy chat o‘z Telegram ID raqami bilan ajratiladi. Masalan, «Mening ismim Ra’no» yoki «Meni Ali deb chaqir» faqat shu chatda ishlaydi. Qisqa xotira sukut bo‘yicha so‘nggi mavzu va murojaat shaklini 20 daqiqagacha eslaydi. Railway’da kalit bo‘lsa bu ikki maydon shifrlangan holda qayta ishga tushirishdan keyin ham tiklanadi. Oddiy rejim diskka xabar matnini yozmaydi.
+Har bir shaxsiy chat o‘z Telegram ID raqami bilan ajratiladi. Masalan, «Mening ismim Ra’no» yoki «Meni Ali deb chaqir» faqat shu chatda ishlaydi. Oddiy rejim kontakt va notanish suhbatdosh uchun birinchi xabardan avtomatik ishlaydi. Alohida buyruq yoki rozilik savoli yo‘q. So‘nggi mavzu, murojaat shakli va taklif qilingan uchrashuv vaqti 20 daqiqa harakatsizlikdan so‘ng unutiladi. Uchrashuv vaqti faqat taklif sifatida ko‘riladi.
+
+Oddiy rejimda suhbatdosh aytgan ayrim ma’lumotlar (o‘rganayotgan tili, kunlik mashq daqiqalari va yoqtirgan rangi) 7 kungacha esda turadi. «Men haqimda nima bilasiz?» deb tekshirish mumkin. Railway’da xotira kaliti bo‘lsa, bu maydonlar shifrlangan holda qayta ishga tushirishdan keyin ham tiklanadi. Oddiy rejim xabar matnlarini diskka yozmaydi va bu ma’lumotlarni AI xizmatiga uzatmaydi. Savollarga mahalliy qoidalar, hisob-kitoblar va egasi alohida ommaviy deb belgilagan profil maydonlari orqali javob beradi. Har qanday savolga batafsil javob bera olmaydi.
 
 Railway’da yangi to‘liq rejimni shu chatdagi suhbatdosh /tarix yoki /avto orqali ochadi. Yangi suhbatdosh /help orqali ham ochishi mumkin. Faqat izohga bevosita «Ha» javobi yoki unga tegishli reaksiya rejimni yoqadi. Oddiy suhbatda izoh takrorlanmaydi. Avvalgi torroq ruxsat avtomatik kengaytirilmaydi.
 
