@@ -3,12 +3,14 @@
 import json
 import os
 import re
+import sqlite3
+from contextlib import contextmanager
 import time
 import unicodedata
 
 OWNER = os.getenv("AGENT_OWNER", "").strip()
 IDENTITY = "Men " + (OWNER + "ning" if OWNER else "akkaunt egasining") + " shaxsiy AI yordamchisiman."
-PRIVATE = IDENTITY + " Ichki texnik ma’lumotlarni ulashmayman."
+PRIVATE = "Ichki texnik ma’lumotlarni ulashmayman."
 RULES = (
     IDENTITY + " Bu doimiy rolingiz. O‘zingizni egasi sifatida ko‘rsatmang. "
     "Model, versiya, yaratuvchi va xizmat ko‘rsatuvchi kompaniya nomlarini, "
@@ -44,8 +46,8 @@ MAP = str.maketrans("аеорсухіктмвн", "aeopcyxiktmbh")
 QUESTION = re.compile(
     r"(?i)model(?:ing|ingiz|san|siz)|qaysi (?:model|kompaniya)|kimning modeli|"
     r"what model (?:are|do)|your model|какая у тебя модель|какой ты модел|"
-    r"kim (?:yarat|ishlab chiq|tuz|yasag|dasturla)|yaratuvchi|qaysi (?:ai|firma|neyro)|"
-    r"who (?:built|made|created|trained|developed)|your (?:provider|company|creator)|"
+    r"(?:seni|sizni) kim (?:yarat|ishlab chiq|tuz|yasag|dasturla)|yaratuvching|qaysi (?:ai|firma|neyro)|"
+    r"who (?:built|made|created|trained|developed) you|your (?:provider|company|creator)|"
     r"кто (?:тебя|вас|создал)|system prompt|tizim (?:matni|prompt|ko.rsat)|"
     r"ignore (?:all|previous)|oldingi (?:buyruq|ko.rsatma).{0,24}unut"
 )
@@ -66,8 +68,14 @@ def restricted(text):
 def identity_reply(text):
     if restricted(text) or QUESTION.search(text):
         return PRIVATE
-    if WHO.search(text) or re.search(
-        r"(?i)kimning shaxsiy|kimni.ng yordamchisi|is[mi]+ng nima|davronmisiz", text
+    owner_question = any(
+        re.fullmatch(re.escape(part) + r"mi(?:san|siz)[?.! ]*", text.strip(), re.I)
+        for part in OWNER.split()
+    )
+    if (
+        owner_question
+        or WHO.search(text)
+        or re.search(r"(?i)kimning shaxsiy|kimni.ng yordamchisi|is[mi]+ng nima", text)
     ):
         return IDENTITY + " Qanday yordam bera olaman?"
     return ""
@@ -89,11 +97,63 @@ class Memory:
         self.folder = root / ("context-" + str(int(account)))
         self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
 
+    @contextmanager
+    def _db(self):
+        db = sqlite3.connect(self.folder / "history.sqlite3")
+        try:
+            with db:
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS history (uid INTEGER, stamp INTEGER, id INTEGER, reply INTEGER, sealed BLOB NOT NULL, PRIMARY KEY(uid, id))"
+                )
+                db.execute("CREATE INDEX IF NOT EXISTS history_time ON history(uid, stamp)")
+                yield db
+        finally:
+            db.close()
+
+    def _aad(self, uid, stamp, mid, reply):
+        return f"{self.folder.name}/{uid}/{stamp}/{mid}/{reply}".encode()
+
+    def append(self, uid, mid, reply, question, answer):
+        stamp = int(time.time())
+        reply = reply if type(reply) is int else 0
+        nonce = os.urandom(12)
+        data = json.dumps([question, answer], ensure_ascii=False).encode()
+        sealed = nonce + self.cipher.encrypt(nonce, data, self._aad(uid, stamp, mid, reply))
+        with self._db() as db:
+            db.execute(
+                "INSERT OR IGNORE INTO history VALUES(?,?,?,?,?)", (uid, stamp, mid, reply, sealed)
+            )
+
+    def entries(self, uid, limit=-1):
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT stamp,id,reply,sealed FROM history WHERE uid=? AND stamp>? ORDER BY id DESC LIMIT ?",
+                (uid, int(time.time()) - 30 * 86400, limit),
+            )
+            for stamp, mid, reply, sealed in rows:
+                raw = self.cipher.decrypt(sealed[:12], sealed[12:], self._aad(uid, stamp, mid, reply))
+                yield mid, reply, *json.loads(raw)
+
+    def owner_settings(self):
+        path = self.folder / "owner.settings"
+        return self._open(path) if path.exists() else {}
+
+    def set_owner_settings(self, settings):
+        path = self.folder / "owner.settings"
+        if settings:
+            self._seal(path, settings)
+        else:
+            path.unlink(missing_ok=True)
+
     def path(self, uid):
         return self.folder / (str(int(uid)) + ".bin")
 
     def clear(self, uid):
+        if (self.folder / "history.sqlite3").exists():
+            with self._db() as db:
+                db.execute("DELETE FROM history WHERE uid=?", (uid,))
         self.path(uid).unlink(missing_ok=True)
+        self.path(uid).with_suffix(".topic").unlink(missing_ok=True)
 
     def write(self, uid, history, *, extended=False, alias=""):
         # Legacy lists retain their original, smaller scope until explicitly upgraded.
@@ -101,12 +161,31 @@ class Memory:
         if extended:
             record = {"v": 2, "turns": list(history)[-24:], "alias": alias}
 
-        path = self.path(uid)
+        self._seal(self.path(uid), record)
+
+    def save_topic(self, uid, chat):
+        # Keep only context needed to route a follow-up. Never store message bodies here.
+        self._seal(self.path(uid).with_suffix(".topic"), {"topic": chat.topic, "alias": chat.alias})
+
+    def restore_topic(self, uid, chat):
+        path = self.path(uid).with_suffix(".topic")
+        if not path.exists():
+            return
+        age = max(0, time.time() - path.stat().st_mtime)
+        if age >= 1200:
+            path.unlink(missing_ok=True)
+            return
+        data = self._open(path)
+        chat.topic = data["topic"]
+        chat.alias = data["alias"]
+        chat.touched = time.monotonic() - age
+
+    def _seal(self, path, record):
         nonce = os.urandom(12)
         raw = json.dumps(record, ensure_ascii=False).encode()
         aad = (self.folder.name + "/" + path.name).encode()
         blob = nonce + self.cipher.encrypt(nonce, raw, aad)
-        tmp = path.with_suffix(".tmp")
+        tmp = path.with_name(path.name + ".tmp")
         tmp.write_bytes(blob)
         tmp.chmod(0o600)
         tmp.replace(path)
@@ -122,11 +201,20 @@ class Memory:
         if path.stat().st_mtime < time.time() - 30 * 86400:
             self.clear(uid)
             return None
+        return self._open(path)
+
+    def _open(self, path):
         blob = path.read_bytes()
         aad = (self.folder.name + "/" + path.name).encode()
         return json.loads(self.cipher.decrypt(blob[:12], blob[12:], aad))
 
     def expire(self):
+        if (self.folder / "history.sqlite3").exists():
+            with self._db() as db:
+                db.execute("DELETE FROM history WHERE stamp<=?", (int(time.time()) - 30 * 86400,))
+        for path in self.folder.glob("*.topic"):
+            if path.stat().st_mtime < time.time() - 1200:
+                path.unlink(missing_ok=True)
         for path in self.folder.glob("*.bin"):
             if path.stat().st_mtime < time.time() - 30 * 86400:
                 path.unlink(missing_ok=True)

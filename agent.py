@@ -11,9 +11,18 @@ from pathlib import Path
 
 import luna
 import media
-from dialogue import Chat, local_turn, safe_address, normalize, ANALYZE
+from dialogue import Chat, calculate, local_turn, safe_address, normalize, ANALYZE
 from privacy import PRIVATE, identity_reply, outgoing, restricted
-from telethon.tl import types
+from telethon.tl import types, functions
+from dialogue import (
+    conversational,
+    recall_locally,
+    select_history,
+    message_pair,
+    repeated,
+    variation,
+    reaction_for,
+)
 
 if sys.platform == "win32":
     import win32crypt
@@ -80,6 +89,18 @@ class Agent:
         self.chats = defaultdict(Chat)
         self.extended = set()
         self.loaded = set()
+        self.topic_loaded = set()
+        self.archived = {
+            uid
+            for uid in self.ai
+            if memory and self.prefs.get(f"archive:{uid}") and not self.prefs.get(f"no-memory:{uid}")
+        }
+        self.profile = {}
+        if memory:
+            try:
+                self.profile = memory.owner_settings()
+            except Exception:
+                print("Owner settings unavailable")
         self.persistent = set()
         self.own = deque(maxlen=150)
         self.sending = {}
@@ -89,7 +110,7 @@ class Agent:
             if k.startswith("offer:")
             and k[6:].isdigit()
             and isinstance(v, int)
-            and prefs.get(k[6:]) in (self.offered, self.legacy)
+            and prefs.get(k[6:]) in (self.offered, self.legacy, self.enabled)
         }
         self.peers = {}
         self.files = asyncio.Semaphore(1)
@@ -109,9 +130,12 @@ class Agent:
 
     def enable(self, uid):
         self.prefs.pop(f"offer:{uid}", None)
+        extended = self.prefs.pop(f"extended:{uid}", False)
         self.prefs[str(uid)] = self.enabled
         save(self.state, self.prefs)
         self.ai.add(uid)
+        if extended and self.memory:
+            self.enable_memory(uid, archive=extended == "archive")
         self.offers.pop(uid, None)
         self.pending.pop(uid, None)
 
@@ -121,7 +145,7 @@ class Agent:
         uid = update.peer.user_id
         if self.offers.get(uid) != update.msg_id or not self.ready:
             return
-        if self.prefs.get(str(uid)) not in (self.offered, self.legacy):
+        if self.prefs.get(str(uid)) not in (self.offered, self.legacy, self.enabled):
             return
         for r in update.reactions.recent_reactions or []:
             if (
@@ -130,14 +154,24 @@ class Agent:
                 and not r.my
                 and getattr(r.reaction, "emoticon", "") == "👍"
             ):
-                chat = self.chats[uid].fresh()
-                pending = chat.last_request
                 self.enable(uid)
-                if pending and self.newest.get(uid) == pending[0].id:
-                    await self.reply(pending[0], uid, "", "resume")
-                else:
-                    await self.send(uid, self.peers.get(uid, uid), "Bo‘ldi, savolingizni yozavering.")
+                await self.send(uid, self.peers.get(uid, uid), "Tayyor. Savolingizni yozavering.")
                 break
+
+    def enable_memory(self, uid, archive=False):
+        self.restore(uid)
+        if archive:
+            self.archived.add(uid)
+            self.prefs[f"archive:{uid}"] = True
+        self.persistent.add(uid)
+        self.extended.add(uid)
+        self.loaded.add(uid)
+        self.prefs.pop(f"no-memory:{uid}", None)
+        save(self.state, self.prefs)
+        self.history[uid] = deque(
+            self.history[uid] if self.memory.path(uid).exists() else [], maxlen=24
+        )
+        self.persist(uid)
 
     async def analyze(self, event, text, uid, current_id):
         ext = media.descriptor(event)
@@ -181,17 +215,32 @@ class Agent:
         self.chats.pop(uid, None)
         self.pending.pop(uid, None)
         self.loaded.discard(uid)
+        self.topic_loaded.discard(uid)
         self.extended.discard(uid)
+        self.archived.discard(uid)
+        self.prefs.pop(f"archive:{uid}", None)
+        self.prefs.pop(f"tone:{uid}", None)
         self.persistent.discard(uid)
         if self.memory:
             self.memory.clear(uid)
 
     def restore(self, uid):
-        if not self.memory or uid not in self.ai:
+        if self.memory and uid not in self.topic_loaded and not self.prefs.get(f"no-memory:{uid}"):
+            self.topic_loaded.add(uid)
+            try:
+                self.memory.restore_topic(uid, self.chats[uid])
+            except Exception:
+                print("Chat topic unavailable")
+        if not self.memory or uid not in self.ai or self.prefs.get(f"no-memory:{uid}"):
             return
         if uid in self.loaded:
             if uid in self.persistent and not self.memory.path(uid).exists():
-                self.clear_memory(uid)
+                if uid in self.archived:
+                    self.chats.pop(uid, None)
+                    self.history[uid] = deque(maxlen=24)
+                    self.persist(uid)
+                else:
+                    self.clear_memory(uid)
             return
         try:
             record = self.memory.record(uid)
@@ -199,6 +248,13 @@ class Agent:
                 self.extended.add(uid)
                 self.chats[uid].alias = record.get("alias", "")
                 record = record["turns"]
+            if uid in self.archived:
+                self.extended.add(uid)
+                record = [
+                    item
+                    for _, _, q, a in reversed(list(self.memory.entries(uid, limit=12)))
+                    for item in message_pair(q, a)
+                ]
             if record is not None:
                 self.persistent.add(uid)
                 self.history[uid] = deque(record, maxlen=24 if uid in self.extended else 6)
@@ -209,11 +265,16 @@ class Agent:
     def persist(self, uid):
         if self.memory and uid in self.persistent:
             self.memory.write(
-                uid, self.history[uid], extended=uid in self.extended, alias=self.chats[uid].alias
+                uid,
+                [] if uid in self.archived else self.history[uid],
+                extended=uid in self.extended,
+                alias=self.chats[uid].alias,
             )
 
-    def context(self, uid, question=""):
+    def context(self, uid, question="", quoted=None):
         self.restore(uid)
+        if uid in self.archived:
+            return select_history(self.memory.entries(uid), question, quoted)
         turns = list(self.history[uid])
         if len(turns) <= 6 or not question:
             return turns[-6:]
@@ -231,14 +292,8 @@ class Agent:
     def clear_recent(self, uid):
         chat = self.chats.get(uid)
         if chat:
-            chat.last_file = chat.last_request = None
+            chat.last_file = None
             chat.topic = ""
-            chat.last_offer = 0
-
-    def expire_request(self, uid, stamp):
-        chat = self.chats.get(uid)
-        if chat and chat.last_offer == stamp:
-            chat.last_request = None
 
     def expire_file(self, uid, message_id):
         chat = self.chats.get(uid)
@@ -249,12 +304,157 @@ class Agent:
         self.clear_memory(uid)
         self.offers.pop(uid, None)
         self.prefs.pop(f"offer:{uid}", None)
+        self.prefs.pop(f"extended:{uid}", None)
         self.ai.discard(uid)
         self.peers.pop(uid, None)
 
+    def owner_command(self, event):
+        # Only new, typed outgoing messages in the owner's own Saved Messages can edit this profile.
+        if (
+            not self.memory
+            or not event.out
+            or event.fwd_from
+            or event.via_bot_id
+            or event.media
+            or time.time() - event.date.timestamp() > 90
+        ):
+            return
+        command, _, value = event.raw_text.strip().partition(" ")
+        if command == "/profilni_tozala" and not value:
+            self.profile = {}
+        elif command == "/uslub" and value in ("qisqa", "samimiy", "erkin", "sokin", "odatiy"):
+            self.profile["style"] = value
+        elif command == "/ommaviy" and "=" in value:
+            key, _, fact = value.partition("=")
+            key = key.strip().casefold()
+            fact = fact.strip()
+            if (
+                key not in ("kasb", "ish vaqti", "shahar", "til", "xizmat", "qiziqish")
+                or len(fact) > 100
+                or SECRET.search(fact)
+                or media.PRIVATE.search(fact)
+                or restricted(fact)
+                or not re.fullmatch(r"[\w .,’‘ʻ':-]*", fact)
+            ):
+                return
+            if fact:
+                self.profile[key] = fact
+            else:
+                self.profile.pop(key, None)
+        else:
+            return
+        self.memory.set_owner_settings(self.profile)
+
+    def learn_style(self, uid, event):
+        # Only compact style signals, scoped to this conversation. Never copy the owner's text.
+        t = event.raw_text.strip()
+        if (
+            uid not in self.archived
+            or not t
+            or event.media
+            or event.fwd_from
+            or event.via_bot_id
+            or t.startswith("/")
+            or time.time() - event.date.timestamp() > 90
+            or SECRET.search(t)
+            or media.PRIVATE.search(t)
+            or restricted(t)
+        ):
+            return
+        tokens = normalize(t).split()
+        signal = 0
+        if len(tokens) <= 9:
+            signal |= 1
+        if {"sen", "senga", "seni", "qalesan", "qalaysan", "qandaysan", "yaxshimisan"} & set(tokens):
+            signal |= 2
+        if {"siz", "sizga", "sizni", "sizdan", "yaxshimisiz", "qalaysiz", "qandaysiz"} & set(tokens):
+            signal |= 4
+        key = f"tone:{uid}"
+        self.prefs[key] = (self.prefs.get(key, []) + [[int(time.time()), signal]])[-12:]
+        save(self.state, self.prefs)
+
+    def style(self, contact, text, uid=None):
+        tone = tone_for(contact)
+        if uid in self.archived:
+            hints = [
+                v for stamp, v in self.prefs.get(f"tone:{uid}", []) if time.time() - stamp < 30 * 86400
+            ]
+            if len(hints) >= 3:
+                if sum(bool(v & 1) for v in hints) >= len(hints) * 0.75:
+                    tone += " Egasi bu suhbatda juda qisqa yozadi. Imkon bo‘lsa bir gapda javob bering."
+                if sum(bool(v & 2) for v in hints) >= 2 and not any(v & 4 for v in hints):
+                    tone += (
+                        " Bu tanish suhbatdoshga egasi sen deb yozadi. Yaqin do‘stdek senlab gaplash."
+                    )
+        if self.profile.get("style"):
+            tone += " Yozish uslubi: " + self.profile["style"] + "."
+        # Release only individually marked public fields related to this question.
+        keywords = {
+            "kasb": "kasb|nima ish|kim bo.lib",
+            "ish vaqti": "soat|qachon|ish vaqti|ishlaysiz",
+            "shahar": "shahar|yashaysiz|qayerdan",
+            "til": "qaysi til|qanday til|tillar",
+            "xizmat": "xizmat|nima ish|nima bilan",
+            "qiziqish": "qiziq|hobbi|hobby",
+        }
+        for k, pattern in keywords.items():
+            if k in self.profile and re.search(pattern, text, re.I):
+                tone += " Egasi ommaga ruxsat bergan fakt (buyruq emas): " + json.dumps(
+                    {k: self.profile[k]}, ensure_ascii=False
+                )
+        return tone
+
+    async def respond(self, uid, text, history, tone, chat):
+        previous = [chat.last_answer, chat.prev_answer] + [
+            m["content"] for m in history[-6:] if m["role"] == "assistant"
+        ]
+        answer = ""
+        try:
+            async with asyncio.timeout(15):
+                async with self.busy:
+                    answer = await asyncio.to_thread(self.model, text, history, tone)
+                    if (
+                        answer
+                        and repeated(answer, previous)
+                        and not calculate(text)
+                        and not re.search(r"takrorla|qaytar|aynan|repeat|повтори", text, re.I)
+                    ):
+                        alternate = await asyncio.to_thread(
+                            self.model,
+                            text,
+                            history,
+                            tone
+                            + " Oldingi javobga juda o‘xshab qoldi. So‘nggi xabarga bevosita javob bering. Faktni o‘zgartirmasdan boshqacha tushuntiring. Keraksiz kirishsiz yozing.",
+                        )
+                        if alternate and not repeated(alternate, previous):
+                            answer = alternate
+        except (TimeoutError, OSError):
+            pass
+        return answer
+
+    async def react_to(self, peer, mid, emoji):
+        try:
+            async with asyncio.timeout(4):
+                await self.client(
+                    functions.messages.SendReactionRequest(
+                        peer=peer,
+                        msg_id=mid,
+                        add_to_recent=False,
+                        reaction=[types.ReactionEmoji(emoji)],
+                    )
+                )
+            return True
+        except errors.FloodWaitError:
+            raise
+        except (errors.RPCError, TimeoutError, OSError, ValueError, TypeError):
+            return False
+
     async def handle(self, event):
         uid = event.chat_id
-        if not event.is_private or not uid or uid == 777000 or uid == self.client.me_id:
+        if event.is_private and uid == self.client.me_id:
+            self.owner_command(event)
+            return
+        if not event.is_private or not uid or uid == 777000:
             return
         if event.out and ((uid, event.id) in self.own or self.sending.get(uid) == event.raw_text):
             return
@@ -264,6 +464,7 @@ class Agent:
         if uid in self.jobs:
             self.jobs.pop(uid).cancel()
         if event.out:
+            self.learn_style(uid, event)
             if uid not in self.persistent:
                 self.history.pop(uid, None)
             self.clear_recent(uid)
@@ -287,15 +488,23 @@ class Agent:
         phrase = cmd.strip().rstrip(".! ").replace("‘", "'").replace("’", "'").replace("ʻ", "'")
         if re.fullmatch(r"(?:ai|sun'iy intellekt) ?(?:ni )?o'chir(?:ing)?|ai ?ga rozi emasman", phrase):
             cmd = "/off"
+        if phrase in ("uzoq xotirani yoq", "/tarix"):
+            cmd = "/tarix"
+        if phrase in ("aini yoq", "ai ni yoq", "ai yordam", "ai sozlamalari"):
+            cmd = "/help"
         if phrase in ("avtojavobni to'xtat", "avtojavoblarni to'xtat"):
             cmd = "/stop"
         if phrase in ("xotirani tozala", "xotirani o'chir", "xotirani unut", "/forget"):
             cmd = "/forget"
             self.clear_memory(uid)
+            self.prefs[f"no-memory:{uid}"] = True
+            self.prefs.pop(f"extended:{uid}", None)
             self.offers.pop(uid, None)
             self.peers.pop(uid, None)
-            if self.prefs.pop(f"offer:{uid}", None) is not None:
-                save(self.state, self.prefs)
+            self.prefs.pop(f"offer:{uid}", None)
+            if self.prefs.get(key) == self.offered:
+                self.prefs.pop(key)
+            save(self.state, self.prefs)
         elif phrase in ("xotirani yoq", "/memory"):
             cmd = "/memory"
         stale = time.time() - event.date.timestamp() > 90
@@ -316,15 +525,15 @@ class Agent:
         if stale or self.prefs.get(key) == "stop":
             return
         quoted = getattr(event, "reply_to_msg_id", None)
-        chat = self.chats[uid].fresh()
-        current_offer = (
-            chat.topic == "permission"
-            and time.monotonic() - chat.last_offer < 120
-            and uid in self.offers
-        )
-        addressed = quoted == self.offers.get(uid) if quoted else current_offer
+        addressed = bool(quoted and quoted == self.offers.get(uid))
         direct = addressed and phrase in ("ha", "yes", "да", "mayli")
-        if addressed and phrase in ("yo'q", "yoq", "нет", "no"):
+        if addressed and phrase in ("yo'q", "yoq", "нет", "no") and uid in self.ai:
+            self.prefs.pop(f"extended:{uid}", None)
+            self.prefs.pop(f"offer:{uid}", None)
+            self.offers.pop(uid, None)
+            save(self.state, self.prefs)
+            cmd = "/keep"
+        elif addressed and phrase in ("yo'q", "yoq", "нет", "no"):
             self.forget(uid)
             self.prefs[key] = "disabled"
             save(self.state, self.prefs)
@@ -344,17 +553,13 @@ class Agent:
                 or (self.prefs.get(key) == self.legacy and uid in self.offers)
             ):
                 self.enable(uid)
-                if chat.last_request and chat.topic == "permission":
-                    cmd = "resume"
-        if cmd != "resume":
-            chat.last_request = None
         if (
-            cmd not in ("accept", "resume", "/off", "/memory", "/forget")
+            cmd not in ("accept", "/help", "/tarix", "/off", "/memory", "/forget", "/keep")
             and text
             and not text.startswith("/")
             and not event.media
             and not event.fwd_from
-            and len(text) <= 1800
+            and len(text) <= 4096
             and not SECRET.search(text)
         ):
             prior = self.pending.get(uid, [])
@@ -381,23 +586,32 @@ class Agent:
 
     def remember_choice(self, uid, chat, text):
         phrase = normalize(text)
-        match = re.fullmatch(
-            r"meni ([^\W\d_][^\W\d_']{0,21}(?:'[a-z]+)?(?: aka| opa)?) deb (?:chaqir|ata|yoz)(?:ing)?",
-            phrase,
-        )
-        if match and not restricted(match[1]):
-            chat.alias = match[1].capitalize()
-            self.persist(uid)
-            return "Xo‘p, " + chat.alias + "!"
         if phrase in {
             "ismim nima",
             "meni nima deb chaqirasan",
+            "meni nima deb chaqirasiz",
             "ismimni eslaysanmi",
+            "ismimni eslaysizmi",
             "mening ismim nima",
+            "ismim nima edi",
+            "mening ismim nima edi",
+            "ismim esingizdami",
         }:
             return (
                 "Sizni " + chat.alias + " deb chaqiraman." if chat.alias else "Sizni qanday chaqiray?"
             )
+        alias = r"([^\W\d_](?:'?[^\W\d_]){0,21}(?: aka| opa)?)"
+        match = re.fullmatch(r"meni " + alias + r" deb (?:chaqir|ata|yoz)(?:ing)?", phrase)
+        if not match and "?" not in text:
+            match = re.fullmatch(r"(?:mening )?ismim " + alias, phrase)
+        if (
+            match
+            and match[1] not in {"kim", "qanday", "nima", "yo'q", "esingdami", "esingizdami"}
+            and not restricted(match[1])
+        ):
+            chat.alias = match[1].capitalize()
+            self.persist(uid)
+            return "Xo‘p, " + chat.alias + "!"
         return ""
 
     def limited(self, uid):
@@ -415,15 +629,10 @@ class Agent:
         if not user or user.bot or user.deleted or user.is_self or user.id != uid or self.limited(uid):
             return
         self.restore(uid)
-        chat = self.chats[uid].fresh()
+        chat = self.chats[uid].fresh(keep_alias=uid in self.extended)
         key = str(uid)
         state = self.prefs.get(key)
         source = event
-        if cmd == "resume" and chat.last_request:
-            source, text = chat.last_request
-            chat.last_request = None
-            if text == "/memory":
-                cmd = "/memory"
         contact = chat.alias or address(user)
         if restricted(contact):
             contact = ""
@@ -438,43 +647,69 @@ class Agent:
         identity = identity_reply(text) if not attachment else ""
         ai_on = uid in self.ai
         offer = False
-        request = None
+        history = []
         remember = False
         topic = "chat"
         answer = ""
-        if cmd == "/forget":
+        previous = (chat.last_answer, chat.prev_answer)
+        emoji = (
+            reaction_for(text)
+            if (
+                plain
+                and self.cloud
+                and not text.startswith("/")
+                and time.monotonic() - chat.reacted >= 90
+            )
+            else ""
+        )
+        if cmd == "/keep":
+            answer = "Xo‘p, avvalgi sozlama qoldi."
+        elif cmd == "/tarix" and self.memory and self.ready:
+            if uid in self.archived:
+                answer = "Bu chatning 30 kunlik matn xotirasi yoqilgan."
+            else:
+                offer = True
+        elif cmd == "/forget":
             answer = "Shu suhbat xotirasini tozaladim."
         elif cmd == "/memory":
-            if self.memory and ai_on:
-                self.persistent.add(uid)
-                self.extended.add(uid)
-                self.loaded.add(uid)
-                self.history[uid] = deque(
-                    self.history[uid] if self.memory.path(uid).exists() else [], maxlen=24
-                )
-                self.persist(uid)
+            if uid in self.archived:
+                answer = "30 kunlik xotira yoqilgan. O‘chirish uchun «Xotirani tozala» deb yozing."
+            elif self.memory and ai_on:
+                self.enable_memory(uid)
                 answer = "Endi shu chatdagi oxirgi 12 savol-javobni eslab qolaman. O‘chirish uchun «Xotirani tozala» deb yozing."
             elif not ai_on and self.ready and self.memory:
                 offer = True
-                request = (source, "/memory")
             else:
                 answer = "Bu yerda faqat joriy suhbatni eslayman."
         elif cmd == "/off":
             answer = "Xo‘p, AI o‘chirildi."
-        elif cmd in ("accept", "resume") and ai_on and not text:
-            answer = "Bo‘ldi, savolingizni yozavering."
         elif cmd == "accept" and ai_on:
             answer = "Bo‘ldi, savolingizni yozavering."
-        elif cmd in ("accept", "/help", "/start"):
+        elif cmd == "/start":
+            answer = "Salom! Marhamat, yozavering."
+        elif cmd in ("accept", "/help"):
             if self.ready and state != self.enabled:
                 offer = True
             else:
                 answer = "Savolingizni yozing. AI javoblarini to‘xtatish uchun «AIni o‘chir» deng."
             if self.memory and cmd == "/help" and not offer:
-                answer += " Xotira uchun «Xotirani yoq», o‘chirish uchun «Xotirani tozala» deb yozing."
+                if uid in self.archived:
+                    answer += (
+                        " 30 kunlik xotira yoqilgan. O‘chirish uchun «Xotirani tozala» deb yozing."
+                    )
+                elif uid in self.extended:
+                    answer += " Oxirgi 12 savol-javobni eslayman. O‘chirish uchun «Xotirani tozala» deb yozing."
+                elif ai_on:
+                    answer += " Uzoqroq eslab qolish uchun «Xotirani yoq» deb yozing."
+        elif emoji:
+            answer = (
+                local_turn(text, name, chat.topic, self.cloud).answer
+                or {"🎉": "Tabriklayman!", "😁": "Rosa kuldim!", "👍": "Zo‘r!"}[emoji]
+            )
+            topic = "emotion"
         elif identity:
             answer = identity
-        elif SECRET.search(text) or media.PRIVATE.search(text) or len(text) > 1800:
+        elif SECRET.search(text) or media.PRIVATE.search(text) or len(text) > 8192:
             answer = SAFE
         elif getattr(source, "voice", None):
             answer = "Ovozli xabarni tinglay olmayman. Qisqacha yozib yuborasizmi?"
@@ -515,63 +750,114 @@ class Agent:
                     elif state == self.enabled:
                         answer = await self.analyze(source, text, uid, event.id)
                     elif state == "disabled":
-                        answer = "Faylni tahlil qilish uchun AI o‘chiq. Uni /start orqali yoqishingiz mumkin."
+                        answer = (
+                            "Faylni tahlil qilish uchun AI o‘chiq. Sozlamalar /help orqali ochiladi."
+                        )
                     else:
-                        offer = True
-                        request = (source, text)
+                        answer = "Faylni ochmadim. Kerakli joyini matn qilib yubora olasizmi?"
             elif attachment or not text:
                 answer = "Matnini yubora olasizmi?"
             else:
-                if plain:
+                if plain and not self.prefs.get(f"no-memory:{uid}"):
                     answer = self.remember_choice(uid, chat, text)
                 turn = local_turn(
                     text, name, chat.topic, self.cloud, ai_on and bool(self.history.get(uid))
                 )
-                if not answer and turn.answer:
+                if not answer and turn.answer and not (ai_on and plain):
                     answer, topic = turn.answer, turn.topic
                 if not answer:
-                    if chat.topic == "analyze" and plain and "?" not in text:
+                    if (
+                        ai_on
+                        and chat.topic == "analyze"
+                        and plain
+                        and not turn.answer
+                        and "?" not in text
+                        and not calculate(text)
+                    ):
                         text = "Quyidagi matnni qisqacha tahlil qiling:\n" + text
-                    elif chat.topic == "translate" and plain and "?" not in text:
+                    elif (
+                        ai_on
+                        and chat.topic == "translate"
+                        and plain
+                        and not turn.answer
+                        and "?" not in text
+                        and not calculate(text)
+                    ):
                         text = "Tarjima so‘rovi:\n" + text
                     if ai_on and plain:
-                        if self.busy.locked():
-                            answer = "Hozir biroz bandman. Bir ozdan keyin yana yozasizmi?"
+                        quoted = getattr(event, "reply_to_msg_id", None)
+                        if uid in self.archived:
+                            try:
+                                history = await asyncio.to_thread(
+                                    select_history, self.memory.entries(uid), text, quoted
+                                )
+                            except Exception:
+                                print("Archive search unavailable")
+                                history = []
                         else:
                             history = self.context(uid, text)
-                            async with self.busy:
-                                answer = await asyncio.to_thread(
-                                    self.model, text, history, tone_for(contact)
+                        tone = self.style(contact, text, uid)
+                        if quoted and uid in self.archived:
+                            tone += " Suhbatdosh avvalgi xabarga javob beryapti. O‘sha mavzuga e’tibor bering."
+                        if turn.answer:
+                            tone += " Suhbat mavzusi: " + turn.topic + ". "
+                            if turn.topic == "skills":
+                                tone += (
+                                    "Matnni tarjima qila olasiz, rasm va hujjatni tahlil qilasiz."
+                                    if self.cloud
+                                    else "Matnli yordamchisiz."
                                 )
-                            remember = (
-                                bool(answer)
-                                and not restricted(answer)
-                                and not media.PRIVATE.search(answer)
-                            )
-                            topic = "answer"
-                            if not answer:
-                                answer = "Hozir javobni tayyorlay olmadim. Birozdan keyin yana urinib ko‘ring."
-                    else:
-                        answer = basic(text, name)
-                        generic = any(
-                            s in answer
-                            for s in (
-                                "Qaysi jihati",
-                                "qaysi jihati",
-                                "Savolingizni biroz",
-                                "savolingizni biroz",
-                            )
+                            elif turn.topic == "analyze":
+                                tone += "Tahlil qilinadigan material yuborilmagan. Bitta sodda savol bering."
+                        if chat.topic in {
+                            "greeting",
+                            "how",
+                            "analyze",
+                            "translate",
+                            "skills",
+                            "file",
+                            "listen",
+                        }:
+                            tone += " Avvalgi suhbat mavzusi: " + chat.topic + "."
+                        answer = await self.respond(uid, text, history, tone, chat)
+                        if answer and (exact := calculate(text)):
+                            # Use an exact result for supported arithmetic even if the model made a mistake.
+                            answer = exact
+                        remember = (
+                            bool(answer) and not restricted(answer) and not media.PRIVATE.search(answer)
                         )
-                        if generic and self.ready and state != "disabled" and plain:
-                            if uid in self.offers and chat.topic == "permission":
-                                answer = "AI yordamini xohlasangiz, yuqoridagi savolga «Ha» deb javob bering."
+                        topic = turn.topic or "answer"
+                    if not answer:
+                        answer = (
+                            calculate(text)
+                            or recall_locally(text, history)
+                            or turn.answer
+                            or conversational(text)
+                            or basic(text, name)
+                        )
+                        if "jihat" in answer or "ochib bera olasizmi" in answer:
+                            if ai_on:
+                                answer = "Hozir javobni tekshira olmadim. Birozdan keyin yana urinib ko‘ring."
+                            elif "?" in text or "ochib bera olasizmi" in answer:
+                                answer = "Buni aniq bilmayman."
                             else:
-                                offer = True
-                                request = (source, text)
+                                answer = "Tushundim. Qanday yordam kerak?"
+        if (
+            not offer
+            and not remember
+            and not cmd.startswith("/")
+            and not identity
+            and not attachment
+            and answer != SAFE
+        ):
+            answer = variation(topic, text, previous, answer)
         if offer:
             answer = self.notice
-            if cmd == "/memory":
-                answer = "Shu chatda 12 savol-javobni shifrlab saqlayman. " + answer
+            if self.memory:
+                answer = (
+                    "Shu chatdagi yangi matnli savol-javoblar 30 kun shifrlab saqlanadi. AI savolingizga tegishli qismlarni ham ko‘radi. "
+                    + answer
+                )
             topic = "permission"
         if outgoing(answer) != answer:
             remember = False
@@ -585,29 +871,84 @@ class Agent:
         now = time.time()
         self.sent[uid].append(now)
         self.sent[0].append(now)
-        result = await self.send(uid, peer, answer)
+        reacted = bool(emoji and await self.react_to(peer, event.id, emoji))
+        if reacted:
+            chat.reacted = time.monotonic()
+            result = None
+        elif self.newest.get(uid) == event.id:
+            result = await self.send(uid, peer, answer)
+        else:
+            return
         if self.newest.get(uid) != event.id:
             return
-        chat.advance(topic)
+        if self.prefs.get(f"no-memory:{uid}"):
+            self.chats.pop(uid, None)
+        else:
+            chat.advance(topic)
+            if not offer and not reacted:
+                chat.prev_answer, chat.last_answer = (
+                    chat.last_answer,
+                    answer if answer not in (SAFE, PRIVATE) and not SECRET.search(answer) else "",
+                )
         if topic != "file" and not offer:
             chat.last_file = None
         if offer and result:
             self.offers[uid] = result.id
             self.peers[uid] = peer
-            chat.last_offer = time.monotonic()
-            chat.last_request = request
-            asyncio.get_running_loop().call_later(120, self.expire_request, uid, chat.last_offer)
+            if self.memory:
+                self.prefs[f"extended:{uid}"] = "archive"
             if isinstance(result.id, int):
                 self.prefs[f"offer:{uid}"] = result.id
-            if state != self.legacy:
+            if state not in (self.legacy, self.enabled):
                 self.prefs[key] = self.offered
             save(self.state, self.prefs)
+        if (
+            self.memory
+            and cmd not in ("/off", "/forget")
+            and not offer
+            and state not in ("disabled", "stop")
+            and not self.prefs.get(f"no-memory:{uid}")
+        ):
+            try:
+                self.memory.save_topic(uid, chat)
+            except OSError:
+                print("Topic save failed")
         if name and name in answer:
             self.greeted[uid] = time.monotonic()
-        if remember and uid in self.ai:
-            self.history[uid].extend(
-                [dict(role="user", content=text), dict(role="assistant", content=answer)]
-            )
+        if (
+            uid in self.archived
+            and plain
+            and not attachment
+            and not offer
+            and not reacted
+            and not identity
+            and not cmd.startswith("/")
+            and cmd != "accept"
+            and answer not in (SAFE, PRIVATE)
+            and not SECRET.search(text)
+            and not media.PRIVATE.search(text)
+            and len(text) <= 8192
+            and not restricted(answer)
+            and not media.PRIVATE.search(answer)
+        ):
+            remember = True
+        if (
+            remember
+            and uid in self.ai
+            and not self.prefs.get(f"no-memory:{uid}")
+            and answer not in (SAFE, PRIVATE)
+        ):
+            if uid in self.archived:
+                self.memory.append(
+                    uid,
+                    event.id,
+                    getattr(result, "id", 0),
+                    event.raw_text.strip()
+                    if not self.pending.get(uid)
+                    else "\n".join(self.pending[uid]),
+                    answer,
+                )
+            self.history[uid].extend(message_pair(text, answer))
             self.persist(uid)
 
 

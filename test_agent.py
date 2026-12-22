@@ -279,7 +279,7 @@ class Checks(unittest.IsolatedAsyncioTestCase):
         from telethon.tl import types
 
         self.send.return_value = Obj(id=100)
-        await self.a.handle(msg(1, "Uchta olma va ikkita olma jami nechta?"))
+        await self.a.handle(msg(1, "/help"))
         self.assertNotIn("🤖", self.send.call_args.args[1])
         await self.a.handle(msg(100, self.send.call_args.args[1], out=True))
         self.assertNotIn(42, self.a.history)
@@ -296,18 +296,21 @@ class Checks(unittest.IsolatedAsyncioTestCase):
         u.msg_id = 100
         with patch.object(self.a, "model", return_value="Beshta.") as model:
             await self.a.reaction(u)
+            model.assert_not_called()
+            await self.a.handle(msg(101, "Uchta olma va ikkita olma jami nechta?"))
             self.assertEqual(self.send.call_args.args[1], "Beshta.")
             self.assertIn("Uchta olma", model.call_args.args[0])
         self.assertEqual(self.a.ai, {42})
-        await self.a.handle(msg(101, "/off"))
+        await self.a.handle(msg(102, "/off"))
         await self.a.reaction(u)
         self.assertFalse(self.a.ai)
 
     async def test_direct_reply(self):
         self.send.return_value = Obj(id=99)
-        await self.a.handle(msg(1, "Uchta olma va ikkita olma jami nechta?"))
+        await self.a.handle(msg(1, "/help"))
         with patch.object(self.a, "model", return_value="Beshta."):
             await self.a.handle(msg(2, "Ha", reply_to_msg_id=99))
+            await self.a.handle(msg(3, "Uchta olma va ikkita olma jami nechta?"))
             self.assertEqual(self.send.call_args.args[1], "Beshta.")
         self.assertIn(42, self.a.ai)
 
@@ -374,14 +377,14 @@ class Checks(unittest.IsolatedAsyncioTestCase):
             self.assertIn("yozavering", self.send.call_args.args[1])
             self.assertNotIn(uid, self.a.offers)
             await self.a.handle(msg(3, "Qaysi tilni o‘rgansam yaxshi?", uid=uid))
-            self.assertIn(uid, self.a.offers)
+            self.assertNotIn(uid, self.a.offers)
 
-    async def test_fast_greeting_no_model(self):
+    async def test_greeting_uses_model_when_enabled(self):
         self.a.ai.add(42)
-        with patch.object(self.a, "model") as model:
+        with patch.object(self.a, "model", return_value="Rahmat, o‘zingiz yaxshimisiz?") as model:
             await self.a.handle(msg(1, "Assalomu alaykum, yaxshimisiz?"))
             self.assertIn("o‘zingiz", self.send.call_args.args[1])
-            model.assert_not_called()
+            model.assert_called_once()
 
     async def test_identity_and_output(self):
         import privacy
@@ -493,23 +496,88 @@ class Checks(unittest.IsolatedAsyncioTestCase):
         await self.a.handle(msg(6, "ismim nima?", uid=402))
         self.assertIn("Kamola", self.send.call_args.args[1])
 
-    async def test_first_question_resumes_once(self):
+    async def test_no_automatic_notices(self):
         self.send.return_value = Obj(id=93)
-        question = "Yetti karra uch nechchi?"
-        with patch.object(self.a, "model", return_value="21 ta.") as model:
-            await self.a.handle(msg(1, question))
+        with patch.object(self.a, "model") as model:
+            for i, text in enumerate(
+                [
+                    "Yetti karra uch nechchi?",
+                    "Nima gap?",
+                    "Ha",
+                    "Samolyot qanday uchadi?",
+                    "Salom",
+                    "Nima?",
+                ],
+                1,
+            ):
+                await self.a.handle(msg(i, text))
+                self.assertEqual(self.send.call_count, i)
+                answer = self.send.call_args.args[1]
+                if i == 1:
+                    self.assertEqual(answer, "21.")
+                for fragment in ("rozili", "Ha yoki", "/help", "«Ha»", "AI bilan"):
+                    self.assertNotIn(fragment, answer)
+            await self.a.handle(msg(7, "Tahlil qil", photo=True, media=Obj()))
+            self.assertFalse(self.a.offers)
+            self.assertFalse(self.a.ai)
             model.assert_not_called()
-            self.assertIn("Ha yoki yo‘q", self.send.call_args.args[1])
-            await self.a.handle(msg(2, "Ha"))
-            self.assertEqual(self.send.call_args.args[1], "21 ta.")
-            model.assert_called_once_with(question, [], tone_for("Onajon"))
-            await self.a.handle(msg(3, "Ha"))
-            self.assertNotIn(question, model.call_args.args[:1])
+
+    async def test_automatic_short_memory_is_private_and_expires(self):
+        import os, privacy
+
+        store = privacy.Memory(self.state.parent, os.urandom(32), 8)
+        a = agent.Agent(self.a.client, {}, True, state=self.state, memory=store)
+        await a.handle(msg(1, "Meni Kamola deb chaqir"))
+        await a.handle(msg(2, "Tahlil qil"))
+        await a.handle(msg(1, "Tarjima qil", uid=43))
+        path = store.path(42).with_suffix(".topic")
+        self.assertNotIn(b"Kamola", path.read_bytes())
+        self.assertFalse(store.path(42).exists())
+        b = agent.Agent(self.a.client, {}, True, state=self.state, memory=store)
+        await b.handle(msg(3, "nima?", uid=43))
+        self.assertIn("tilni", self.send.call_args.args[1])
+        self.assertFalse(b.chats[43].alias)
+        await b.handle(msg(3, "nima?"))
+        self.assertIn("matn", self.send.call_args.args[1])
+        self.assertEqual(b.chats[42].alias, "Kamola")
+        await b.handle(msg(4, "/forget"))
+        await b.handle(msg(5, "Salom"))
+        self.assertFalse(path.exists())
+        other = store.path(43).with_suffix(".topic")
+        os.utime(other, (1, 1))
+        c = agent.Agent(self.a.client, agent.load(self.state), True, state=self.state, memory=store)
+        c.restore(43)
+        self.assertEqual(c.chats[43].topic, "")
+        self.assertFalse(other.exists())
+        self.assertFalse(c.chats[42].alias)
+
+    async def test_enabled_chat_persists_without_separate_memory_command(self):
+        import os, privacy
+
+        store = privacy.Memory(self.state.parent, os.urandom(32), 8)
+        self.send.return_value = Obj(id=199)
+        a = agent.Agent(self.a.client, {}, True, state=self.state, memory=store)
+        await a.handle(msg(1, "/help"))
+        self.assertIn("30 kun", self.send.call_args.args[1])
+        await a.handle(msg(2, "Ha", reply_to_msg_id=199))
+        with patch.object(a, "model", return_value="Nimani tahlil qilay?") as model:
+            await a.handle(msg(3, "Tahlil qil"))
+            await a.handle(msg(4, "nima"))
+            self.assertEqual(model.call_args.args[0], "nima")
+            self.assertEqual(len(model.call_args.args[1]), 2)
+        self.assertEqual(a.history[42].maxlen, 24)
+        self.assertNotIn(b"Tahlil", store.path(42).read_bytes())
+        b = agent.Agent(self.a.client, agent.load(self.state), True, state=self.state, memory=store)
+        self.assertEqual(b.context(42)[0]["content"], "Tahlil qil")
+        self.assertFalse(b.context(43))
+        await b.handle(msg(5, "/off"))
+        self.assertFalse(store.path(42).exists())
+        self.assertFalse(store.path(42).with_suffix(".topic").exists())
 
     async def test_unrelated_yes_does_not_opt_in(self):
         self.send.return_value = Obj(id=93)
         with patch.object(self.a, "model") as model:
-            await self.a.handle(msg(1, "Futbol haqida gapirib ber"))
+            await self.a.handle(msg(1, "/help"))
             await self.a.handle(msg(2, "Salom"))
             await self.a.handle(msg(3, "Ha"))
             model.assert_not_called()
@@ -521,6 +589,7 @@ class Checks(unittest.IsolatedAsyncioTestCase):
     async def test_offer_survives_restart_without_raw_message(self):
         self.send.return_value = Obj(id=97)
         await self.a.handle(msg(1, "Yashil daftar haqida she’r yoz"))
+        await self.a.handle(msg(2, "/help"))
         prefs = agent.load(self.state)
         self.assertNotIn("daftar", str(prefs))
         other = agent.Agent(self.a.client, prefs, True, state=self.state)
@@ -598,10 +667,10 @@ class Checks(unittest.IsolatedAsyncioTestCase):
         self.send.return_value = Obj(id=76)
         await a.handle(msg(1, "Xotirani yoq"))
         self.assertFalse(store.path(42).exists())
-        await a.handle(msg(2, "Ha"))
+        await a.handle(msg(2, "Ha", reply_to_msg_id=76))
         self.assertIn(42, a.extended)
         await a.handle(msg(3, "Xotirani yoq", uid=43))
-        await a.handle(msg(4, "Yo‘q", uid=43))
+        await a.handle(msg(4, "Yo‘q", uid=43, reply_to_msg_id=76))
         self.assertFalse(store.path(43).exists())
         self.assertNotIn(43, a.ai)
 
@@ -617,8 +686,196 @@ class Checks(unittest.IsolatedAsyncioTestCase):
 
     async def test_decline_blocks_repeated_notices(self):
         self.send.return_value = Obj(id=84)
-        await self.a.handle(msg(1, "Qaysi shahar katta?"))
-        await self.a.handle(msg(2, "Yo‘q"))
+        await self.a.handle(msg(1, "/help"))
+        await self.a.handle(msg(2, "Yo‘q", reply_to_msg_id=84))
         self.assertNotIn(42, self.a.ai)
         await self.a.handle(msg(3, "Qaysi shahar katta?"))
         self.assertNotIn("Ha yoki", self.send.call_args.args[1])
+
+    async def test_simple_introduction_is_per_sender(self):
+        await self.a.handle(msg(1, "Mening ismim Ra’no"))
+        await self.a.handle(msg(2, "Ismim nima edi?"))
+        self.assertIn("Ra'no", self.send.call_args.args[1])
+        await self.a.handle(msg(1, "Ismim nima?", uid=44))
+        self.assertNotIn("Ra'no", self.send.call_args.args[1])
+        self.a.chats[42].touched = time.monotonic() - 1300
+        await self.a.handle(msg(3, "Ismim nima?"))
+        self.assertNotIn("Ra'no", self.send.call_args.args[1])
+
+    async def test_no_memory_after_forget_and_arithmetic_check(self):
+        import os, privacy
+
+        store = privacy.Memory(self.state.parent, os.urandom(32), 8)
+        a = agent.Agent(self.a.client, {}, True, state=self.state, memory=store)
+        a.enable(42)
+        a.enable_memory(42)
+        await a.handle(msg(1, "/forget"))
+        with patch.object(a, "model", return_value="Yigirma.") as model:
+            await a.handle(msg(2, "3+4"))
+            self.assertEqual(self.send.call_args.args[1], "7.")
+            await a.handle(msg(3, "Salom"))
+            self.assertEqual(model.call_args.args[1], [])
+            self.assertFalse(a.context(42))
+            self.assertNotIn(42, a.chats)
+            self.assertFalse(store.path(42).exists())
+            self.assertFalse(store.path(42).with_suffix(".topic").exists())
+            await a.handle(msg(4, "Xotirani yoq"))
+            await a.handle(msg(5, "20/0"))
+            self.assertIn("Nolga", self.send.call_args.args[1])
+            self.assertTrue(store.read(42))
+
+    def test_reject_repeated_permissions(self):
+        self.assertFalse(acceptable("Bunga rozimisiz?"))
+        self.assertFalse(acceptable("Ha yoki yo‘q."))
+        self.assertTrue(acceptable("7"))
+
+    async def test_emoji_reaction_is_contextual(self):
+        client = AsyncMock()
+        client.me_id = 8
+        client.send_message = self.send
+        a = agent.Agent(client, {}, True, state=self.state)
+        a.cloud = True
+        await a.handle(msg(1, "O‘qishga kirdim!"))
+        req = client.await_args.args[0]
+        self.assertEqual(req.peer, 42)
+        self.assertEqual(req.msg_id, 1)
+        self.assertEqual(req.reaction[0].emoticon, "🎉")
+        self.send.assert_not_called()
+        await a.handle(msg(2, "Zo‘r!"))
+        await a.handle(msg(3, "Yutdim?", uid=43))
+        await a.handle(msg(4, "Jiddiy ahvol. Yordam bera olasizmi?", uid=44))
+        client.assert_awaited_once()
+        self.assertEqual(self.send.await_count, 3)
+        client.side_effect = OSError
+        await a.handle(msg(5, "Yutdim", uid=46))
+        self.assertIn("Tabrik", self.send.call_args.args[1])
+
+    async def test_nonrepetitive(self):
+        await self.a.handle(msg(1, "Salom"))
+        await self.a.handle(msg(2, "Salom"))
+        await self.a.handle(msg(3, "Salom"))
+        self.assertEqual(len(set(c.args[1] for c in self.send.call_args_list)), 3)
+        self.a.enable(42)
+        with patch.object(
+            self.a,
+            "model",
+            side_effect=["Daryo oqadi.", "Daryo oqadi.", "Suv balanddan pastga qarab oqadi."],
+        ) as model:
+            await self.a.handle(msg(4, "Daryo nima qiladi?"))
+            await self.a.handle(msg(5, "Nega?"))
+            self.assertEqual(model.call_count, 3)
+            self.assertIn("balanddan", self.send.call_args.args[1])
+
+    async def test_owner_profile_and_style_are_not_shared_between_chats(self):
+        import os, privacy
+
+        store = privacy.Memory(self.state.parent, os.urandom(32), 8)
+        a = agent.Agent(self.a.client, {}, True, state=self.state, memory=store)
+        await a.handle(msg(1, "/ommaviy kasb=Shoir", uid=8, out=True, fwd_from=True))
+        await a.handle(msg(2, "/ommaviy kasb=Shoir", uid=8, out=False))
+        await a.handle(msg(3, "/ommaviy kasb=Shoir", uid=41))
+        self.assertFalse(a.profile)
+        await a.handle(msg(4, "/ommaviy kasb=Muhandis", uid=8, out=True))
+        await a.handle(msg(5, "/uslub erkin", uid=8, out=True))
+        self.assertNotIn(b"Muhandis", (store.folder / "owner.settings").read_bytes())
+        self.assertNotIn("Muhandis", a.style("", "salom"))
+        self.assertIn("Muhandis", a.style("", "Qanday kasb egasisiz?"))
+        a.enable(42)
+        a.enable_memory(42, archive=True)
+        for i, t in enumerate(("senga binafsha kerakmi", "sen qalaysan", "yaxshi"), 6):
+            await a.handle(msg(i, t, out=True))
+        self.assertNotIn("binafsha", str(a.prefs))
+        self.assertIn("senlab", a.style("", "Salom", 42))
+        self.assertNotIn("senlab", a.style("", "Salom", 41))
+        b = agent.Agent(self.a.client, agent.load(self.state), True, state=self.state, memory=store)
+        self.assertEqual(b.profile["kasb"], "Muhandis")
+        await b.handle(msg(10, "/profilni_tozala", uid=8, out=True))
+        self.assertFalse(store.owner_settings())
+        await b.handle(msg(11, "/forget"))
+        self.assertNotIn("tone:42", b.prefs)
+
+    async def test_long_archive_quoted_topic_removal_and_ttl(self):
+        import os, privacy
+
+        store = privacy.Memory(self.state.parent, os.urandom(32), 8)
+        a = agent.Agent(self.a.client, {}, True, state=self.state, memory=store)
+        a.enable(42)
+        a.enable_memory(42, archive=True)
+        with patch("privacy.time.time", return_value=time.time() - 31 * 86400):
+            store.append(42, 1, 2, "Eskirgan yozuv", "Javob")
+        store.append(42, 3, 4, "Velosipedim binafsha", "Yaxshi.")
+        store.append(43, 3, 4, "Velosipedim moviy", "Tushunarli.")
+        store.append(42, 5, 6, "Samarqandga kelgandim", "Qachon?")
+        for i in range(20):
+            store.append(42, 8 + i * 2, 9 + i * 2, "Toshkent " + str(i), "Tushunarli")
+        store.expire()
+        b = agent.Agent(self.a.client, agent.load(self.state), True, state=self.state, memory=store)
+        self.assertNotIn(b"binafsha", (store.folder / "history.sqlite3").read_bytes())
+        self.assertEqual(len(list(store.entries(42))), 22)
+        found = str(b.context(42, "Velosipedim qanaqa edi?"))
+        self.assertIn("binafsha", found)
+        self.assertNotIn("moviy", found)
+        self.assertNotIn("Samarqand", found)
+        self.assertIn("Samarqand", str(b.context(42, "Qachon?", 6)))
+        self.assertNotIn("Eskirgan", str(b.context(42, "Birinchi xabarni top")))
+        await b.handle(msg(80, "/forget"))
+        self.assertEqual(list(store.entries(42)), [])
+        self.assertEqual(len(list(store.entries(43))), 1)
+
+    async def test_existing_settings_not_silently_expanded(self):
+        import os, privacy
+
+        store = privacy.Memory(self.state.parent, os.urandom(32), 8)
+        a = agent.Agent(self.a.client, {}, True, state=self.state, memory=store)
+        a.enable(42)
+        self.send.return_value = Obj(id=39)
+        await a.handle(msg(1, "/tarix"))
+        self.assertNotIn(42, a.archived)
+        await a.handle(msg(2, "Yo‘q", reply_to_msg_id=39))
+        self.assertIn(42, a.ai)
+        self.assertNotIn(42, a.archived)
+        await a.handle(msg(3, "/tarix"))
+        await a.handle(msg(4, "Ha", reply_to_msg_id=39))
+        self.assertIn(42, a.archived)
+
+    def test_ordinary_questions_reach_model(self):
+        self.assertFalse(agent.SECRET.search("2025 yilda necha kun bor?"))
+        self.assertFalse(agent.SECRET.search("Bank nima?"))
+        self.assertFalse(agent.identity_reply("Telefonni kim yaratgan?"))
+        self.assertTrue(agent.SECRET.search("SMS 2024"))
+        self.assertTrue(agent.SECRET.search("parol 123456"))
+        self.assertTrue(acceptable("Bu yerda 2 < 3."))
+        self.assertTrue(acceptable("Olma. " * 120))
+
+    async def test_history_recall_during_model_outage(self):
+        import os, privacy
+
+        store = privacy.Memory(self.state.parent, os.urandom(32), 8)
+        a = agent.Agent(self.a.client, {}, True, state=self.state, memory=store)
+        a.enable(42)
+        a.enable_memory(42, archive=True)
+        store.append(42, 1, 2, "Men yashil velosiped tanladim.", "Ajoyib.")
+        store.append(43, 1, 2, "Men sariq velosiped tanladim.", "Ajoyib.")
+        with patch.object(a, "model", return_value=""):
+            await a.handle(msg(4, "Men qanday velosiped tanlagandim?"))
+            self.assertIn("yashil", self.send.call_args.args[1])
+            self.assertNotIn("sariq", self.send.call_args.args[1])
+            await a.handle(msg(5, "3+7"))
+            self.assertEqual(self.send.call_args.args[1], "10.")
+
+    def test_billing_backoff_and_recovery(self):
+        import luna
+
+        model = luna.Luna("dummy")
+        with (
+            patch.object(
+                luna, "request", side_effect=luna.ServiceError("AI HTTP 429 insufficient_quota")
+            ) as req,
+            patch("builtins.print"),
+        ):
+            self.assertEqual(model("Salom", [], ""), "")
+            self.assertEqual(model("Salom", [], ""), "")
+            req.assert_called_once()
+            with patch("luna.time.monotonic", return_value=model.retry_at + 1):
+                model("Salom", [], "")
+                self.assertEqual(req.call_count, 2)

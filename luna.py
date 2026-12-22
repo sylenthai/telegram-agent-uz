@@ -10,8 +10,8 @@ from types import SimpleNamespace
 from brain import GUIDE, SECRET, acceptable
 
 MODEL = "gpt-5.6-luna"
-NOTICE = ("Bu savol, keyingi xabarlar va tahlil so‘ragan fayllaringizni shu chatda "
-          "tashqi AI bilan ko‘rib chiqaymi? Ha yoki yo‘q.")
+NOTICE = ("Shu chatda keyingi xabarlarni va tahlil so‘ragan fayllarni tashqi AI bilan "
+          "qayta ishlash uchun shu xabarga «Ha» deb javob bering. O‘chirish uchun /off.")
 
 
 class ServiceError(Exception):
@@ -27,6 +27,13 @@ def request(host, path, data=None, key=None):
         conn.request("GET" if data is None else "POST", path,
                      None if data is None else json.dumps(data), headers)
         r = conn.getresponse()
+        if r.status==429 and host=="api.openai.com":
+            try:
+                error=json.loads(r.read(8192)).get("error",{})
+                if {error.get("type"),error.get("code")} & {"insufficient_quota","credit_balance_exhausted","organization_spend_limit_exceeded","project_spend_limit_exceeded","api_key_spend_limit_exceeded"}:
+                    raise ServiceError("AI HTTP 429 insufficient_quota")
+            except (AttributeError,ValueError,TypeError):
+                pass
         if r.status != 200:
             raise ServiceError(f"{host} HTTP {r.status}")
         return json.loads(r.read())
@@ -38,18 +45,19 @@ class Luna:
     def __init__(self, key):
         self.key = key
         self.calls = deque()
+        self.retry_at=0
 
     def __call__(self, text, history, tone, attachment=None):
         now = time.monotonic()
         while self.calls and self.calls[0] < now - 3600:
             self.calls.popleft()
-        if len(self.calls) >= 60 or SECRET.search(text):
+        if now<self.retry_at or len(self.calls) >= 60 or SECRET.search(text):
             return ""
         self.calls.append(now)
         content = text
         if attachment:
             content = [dict(type="input_text",text=text),attachment]
-        data = dict(model=MODEL, store=False, max_output_tokens=400 if attachment else 220,
+        data = dict(model=MODEL, store=False, max_output_tokens=1050,
                     reasoning={"effort":"none"},
                     instructions=GUIDE + "\nOhang: " + tone,
                     input=[*history,dict(role="user",content=content)])
@@ -62,6 +70,8 @@ class Luna:
             if acceptable(result):
                 return result
         except ServiceError as exc:
+            if "429" in str(exc):
+                self.retry_at=time.monotonic()+(60 if "insufficient_quota" in str(exc) else 15)
             print(str(exc))
         except Exception:
             print("OpenAI bilan ulanishda xato.")

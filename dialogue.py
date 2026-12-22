@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass
 import re
+import heapq
+from difflib import SequenceMatcher
 import time
 import unicodedata
 
@@ -89,14 +91,18 @@ class Chat:
     topic: str = ""
     touched: float = 0
     last_file: object = None
-    last_request: object = None
-    last_offer: float = 0
     alias: str = ""
+    last_answer: str = ""
+    prev_answer: str = ""
+    reacted: float = -3600
 
-    def fresh(self):
+    def fresh(self, keep_alias=False):
         if time.monotonic() - self.touched > 1200:
             self.topic = ""
-            self.last_file = self.last_request = None
+            self.last_answer = self.prev_answer = ""
+            if not keep_alias:
+                self.alias = ""
+            self.last_file = None
         return self
 
     def advance(self, topic):
@@ -192,10 +198,6 @@ def local_turn(text, name, previous, files, model_context=False):
             return Turn("Fayldagi nimani bilmoqchisiz? Masalan, «Asosiy fikrlarni ayt».", "file")
         if previous == "how":
             return Turn("Ahvolingizni so‘ragandim. Ishlaringiz yaxshimi?", "how")
-        if previous == "permission":
-            return Turn(
-                "Savolingizni AI yordamida ko‘rib chiqishimga ruxsat so‘ragandim.", "permission"
-            )
         if not model_context:
             return Turn("Qaysi gapni tushuntirib beray?", "clarify")
     if previous in {"answer", "translate", "analyze", "file"} and model_context and body in SHORT:
@@ -218,3 +220,287 @@ def local_turn(text, name, previous, files, model_context=False):
     if body in {"yaxshiman", "yaxshi", "zo'r", "yaxshi rahmat"}:
         return Turn("Yaxshi ekan!", "chat")
     return Turn()
+
+
+NUMBERS = {
+    word: i
+    for i, word in enumerate(
+        ("nol", "bir", "ikki", "uch", "to'rt", "besh", "olti", "yetti", "sakkiz", "to'qqiz", "o'n")
+    )
+}
+
+
+def calculate(text):
+    """Small, explicit arithmetic grammar. Never evaluate a sender's Python."""
+    raw = text.casefold().translate(str.maketrans("’‘ʻʼ", "'" * 4)).strip(" ?!.")
+    match = re.fullmatch(
+        r"([\w']+) *(karra|marta|plus|minus|qo'shuv|ayiruv|bo'luv|[+*/×÷−-]) *([\w']+)(?: (?:qancha|necha|nechchi|necha bo'ladi|qancha bo'ladi))?",
+        raw,
+    )
+    if not match:
+        return ""
+    a, op, b = match.groups()
+
+    def number(s):
+        return int(s) if re.fullmatch(r"\d{1,3}", s) else NUMBERS.get(s)
+
+    a, b = number(a), number(b)
+    if a is None or b is None:
+        return ""
+    if op in ("-", "−", "minus", "ayiruv"):
+        c = a - b
+    elif op in ("+", "plus", "qo'shuv"):
+        c = a + b
+    elif op in ("/", "÷", "bo'luv"):
+        if b == 0:
+            return "Nolga bo‘lib bo‘lmaydi."
+        c = a // b if a % b == 0 else f"{a}/{b}"
+    else:
+        c = a * b
+    return str(c) + "."
+
+
+def message_pair(question, answer):
+    return [dict(role="user", content=question), dict(role="assistant", content=answer)]
+
+
+def keywords(text):
+    skip = {
+        "esla",
+        "eslaysizmi",
+        "nima",
+        "mening",
+        "men",
+        "haqida",
+        "aytgandim",
+        "aytgan",
+        "bilan",
+        "edi",
+        "qaysi",
+        "qanday",
+        "nima",
+        "yana",
+        "qanaqa",
+        "what",
+        "that",
+        "meniki",
+        "qachon",
+        "haqida",
+        "menga",
+        "oldin",
+        "esingdami",
+        "esingizdami",
+        "nimani",
+        "necha",
+        "bormi",
+        "bor",
+        "qilib",
+        "qil",
+        "kerak",
+        "qayerda",
+        "nimalar",
+        "deb",
+        "siz",
+        "sen",
+        "yoki",
+        "juda",
+        "faqat",
+    }
+    return {w[:5] for w in normalize(text).split() if w not in skip and (len(w) >= 3 or w.isdecimal())}
+
+
+def select_history(entries, question, quoted=None):
+    """Prioritize replies to a specific message, recent exchanges, and relevant older turns."""
+    keys = keywords(question)
+    recent = []
+    ranked = []
+    direct = None
+    first = None
+    for i, (mid, rid, ask, reply) in enumerate(entries):
+        if quoted and quoted in (mid, rid):
+            direct = (mid, ask, reply, rid)
+        if i < 6:
+            recent.append((mid, ask, reply))
+        elif keys:
+            score = 3 * len(keys & keywords(ask)) + len(keys & keywords(reply))
+            if score:
+                heapq.heappush(ranked, (score, mid, ask, reply))
+                if len(ranked) > 6:
+                    heapq.heappop(ranked)
+        first = (mid, ask, reply)
+    if re.search(r"\b(?:birinchi|dastlab|boshida|avvaliga|ilk)\b", normalize(question)) and first:
+        recent.insert(0, first)
+    if direct:
+        recent.insert(0, direct[:3])
+    recent.extend(entry[1:] for entry in sorted(ranked, reverse=True))
+    chosen = {}
+    remaining = 18000
+    for mid, ask, reply in recent:
+        if mid in chosen or len(ask) + len(reply) > remaining:
+            continue
+        chosen[mid] = message_pair(ask, reply)
+        remaining -= len(ask) + len(reply)
+    if direct and direct[0] in chosen:
+        quoted_pair = chosen[direct[0]]
+        index = 1 if quoted == direct[3] else 0
+        quoted_pair[index]["content"] = "[Shu xabarga javob berildi] " + quoted_pair[index]["content"]
+    return [part for mid in sorted(chosen) for part in chosen[mid]]
+
+
+def reaction_for(text):
+    if "?" in text:
+        return ""
+    s = normalize(text)
+    if re.fullmatch(r"(?:ha){2,}|(?:xa){2,}|juda kulgili|rosa kuldim|o'lib kuldim", s) or re.fullmatch(
+        r"[😂🤣😄 ]{1,8}", text.strip()
+    ):
+        return "😁"
+    if s in {
+        "yutdim",
+        "biz yutdik",
+        "o'qishga kirdim",
+        "imtihondan o'tdim",
+        "uddaladim",
+        "ishim o'xshadi",
+        "g'olib bo'ldim",
+    }:
+        return "🎉"
+    if s in {
+        "zo'r",
+        "gap yo'q",
+        "ajoyib",
+        "rahmat katta",
+        "katta rahmat",
+        "ming rahmat",
+        "zo'r bo'ldi",
+        "qoyil",
+    }:
+        return "👍"
+    return ""
+
+
+def repeated(answer, previous):
+    s = normalize(answer)
+    if not s or len(s) < 8 or any(c.isdigit() for c in s):
+        return False
+    for item in previous:
+        t = normalize(item)
+        if t and (
+            s == t
+            or (
+                len(s) > 35
+                and len(s) < 400
+                and len(t) < 400
+                and SequenceMatcher(None, s, t).ratio() > 0.90
+            )
+        ):
+            return True
+    return False
+
+
+def variation(topic, text, previous, answer):
+    options = {
+        "greeting": ["Salom!", "Va alaykum assalom!", "Assalomu alaykum!"],
+        "how": ["Rahmat! O‘zingiz yaxshimisiz?", "Sizda nima gaplar?", "Ishlaringiz qalay?"],
+        "listen": ["Marhamat, eshitaman.", "Bemalol yozing.", "Qani, ayting."],
+        "analyze": [
+            "Qaysi qismini ko‘rib chiqay?",
+            "Tahlil qiladigan narsangizni yuboring.",
+            "Nimani ko‘rib beray?",
+        ],
+        "translate": ["Qaysi tilga o‘giray?", "Matnni va kerakli tilni yozing."],
+        "skills": [
+            "Masalan, uzun matnni qisqartiraman.",
+            "Matn yozishga yoki tarjimaga yordam bera olaman.",
+        ],
+    }
+    variants = options.get(topic, [])
+    words = normalize(text)
+    if words in {"rahmat", "raxmat", "tashakkur", "katta rahmat"}:
+        variants = ["Arzimaydi!", "Bemalol!", "Doim yordam beraman."]
+    elif words in {"mayli", "ha", "yaxshi", "xo'p", "hop", "ok", "yo'q"}:
+        variants = ["Xo‘p.", "Tushunarli.", "Mayli."]
+    elif answer == "Buni aniq bilmayman.":
+        variants = ["Aniq javobim yo‘q.", "Adashtirib qo‘ymay, buni bilmayman."]
+    elif answer == "Tushundim. Qanday yordam kerak?":
+        variants = ["Nima qilay?", "Qaysi joyini ko‘rib beray?"]
+    elif answer.startswith("Hozir javobni tekshira"):
+        variants = ["Hozir javob olishda uzilish bo‘lyapti.", "Birozdan keyin qayta yozib ko‘rasizmi?"]
+    if answer in previous or repeated(answer, previous):
+        return next((v for v in variants if v not in previous and not repeated(v, previous)), answer)
+    return answer
+
+
+def recall_locally(text, history):
+    if not history:
+        return ""
+    phrase = normalize(text)
+    if not re.search(
+        r"esla|esing|esingiz|aytgan|degand|yozgan|tanlagan|edi\b|oxirgi gap|avvalgi gap|birinchi xabar",
+        phrase,
+    ):
+        return ""
+    keys = keywords(text)
+    best = (0, "")
+    for message in history:
+        if message["role"] != "user":
+            continue
+        value = message["content"].removeprefix("[Shu xabarga javob berildi] ").strip()
+        fact = re.split(r"[.!?\n]", value, 1)[0].strip()
+        if (
+            not fact
+            or len(fact) > 160
+            or "?" in value[: len(fact) + 1]
+            or re.search(r"eslays|degandim|aytgandim|yozgandim", normalize(fact))
+        ):
+            continue
+        if "birinchi xabar" in phrase or "boshida nima" in phrase:
+            return f"«{fact}» deb yozgandingiz."
+        score = len(keys & keywords(fact))
+        if score and score >= best[0]:
+            best = (score, fact)
+    if best[0]:
+        return f"«{best[1]}» degandingiz."
+    return ""
+
+
+def conversational(text):
+    body = normalize(text)
+    greeting = HELLO.match(body)
+    if greeting:
+        body = body[greeting.end() :].strip()
+    if re.fullmatch(
+        r"(?:bugun )?(?:yutdim|o'qishga kirdim|imtihondan o'tdim|uddaladim|g'olib bo'ldim)", body
+    ):
+        return "Tabriklayman! Juda yaxshi yangilik."
+    if re.fullmatch(r"(?:juda )?(?:zo'r|ajoyib|qoyil|gap yo'q)", body):
+        return "Menga ham yoqdi!"
+    if body in {
+        "xafa bo'ldim",
+        "xafa bo'lyapman",
+        "kayfiyatim yo'q",
+        "siqildim",
+        "yomonman",
+        "charchadim",
+        "juda charchadim",
+    }:
+        return "Nima bo‘ldi? Xohlasangiz, gaplashamiz."
+    if body in {"nima qilyapsan", "nima qilyapsiz", "nima qilayapsan", "nima qivosan", "nima gaplar"}:
+        return "Shu yerdaman. Sizda nima gaplar?"
+    if body in {"sog'indim", "sizni sog'indim", "seni sog'indim"}:
+        return "Buni eshitish yoqimli. Qalaysiz?"
+    if re.fullmatch(
+        r"(?:menga )?(?:telegram )?bot (?:kerak|qil|yoz|yasab ber|yaratib ber|yozib ber)", body
+    ):
+        return "Bot qanday ishni bajarishi kerak?"
+    if re.fullmatch(
+        r"(?:menga )?(?:bitta )?(?:sayt|veb sayt) (?:kerak|qil|tuzib ber|yaratib ber|yozib ber)", body
+    ):
+        return "Sayt nima uchun kerak? Masalan, savdo yoki xizmatlar uchunmi?"
+    if re.fullmatch(r"(?:salom )?(?:qayerdasan|qayerdasiz|qattan|qattasan|qayerda)", body):
+        return "Hozir qayerdaligini bilmayman."
+    if re.fullmatch(r"(?:meni )?(?:eshityapsanmi|ko'ryapsanmi|o'qiyapsanmi|eshityapsizmi)", body):
+        return "Xabaringizni ko‘ryapman, yozavering."
+    if body in {"nima uchun", "nega", "nimaga", "nega unday", "tushunmadim"}:
+        return "Qaysi gapimni tushuntiray?"
+    return ""
