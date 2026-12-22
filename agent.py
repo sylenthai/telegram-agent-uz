@@ -31,7 +31,19 @@ if sys.platform == "win32":
     import win32api
 from telethon import TelegramClient, events, errors
 from telethon.sessions import StringSession
-from brain import SECRET, SAFE, NOTICE, natural, address, basic, local_ai, tone_for, permission_prompt
+from brain import (
+    SECRET,
+    SAFE,
+    NOTICE,
+    natural,
+    address,
+    basic,
+    local_ai,
+    tone_for,
+    permission_prompt,
+    incomplete_answer,
+    SHORT_REQUEST,
+)
 
 ROOT = (
     Path(os.environ["LOCALAPPDATA"]) / "TelegramAgentUZ" if sys.platform == "win32" else Path("/data")
@@ -95,6 +107,7 @@ class Agent:
         self.block_until = 0
         self.newest = memory.recent_deliveries() if memory else {}
         self.lookups = defaultdict(set)
+        self.lookup_locks = defaultdict(asyncio.Lock)
         self.inflight = set()
         self.last_cleanup = time.monotonic()
         self.activity = dict.fromkeys(self.newest, self.last_cleanup)
@@ -103,6 +116,8 @@ class Agent:
         self.searches = asyncio.Semaphore(2)
         self.pending = {}
         self.pending_ids = {}
+        self.owner_lock = asyncio.Lock()
+        self.owner_replies = deque(maxlen=120)
         self.greeted = {}
         self.chats = defaultdict(Chat)
         self.extended = set()
@@ -312,7 +327,7 @@ class Agent:
                         + text
                     )
                 try:
-                    async with asyncio.timeout(17):
+                    async with asyncio.timeout(25):
                         answer = await self.model_call(uid, text, [], tone_for(""), payload)
                 except TimeoutError:
                     answer = ""
@@ -437,6 +452,96 @@ class Agent:
         self.ai.discard(uid)
         self.peers.pop(uid, None)
 
+    async def ask_owner(self, event):
+        # Saved Messages also contains private notes. Only explicit addresses and replies are questions.
+        uid = self.client.me_id
+        if (
+            not event.out
+            or event.media
+            or event.fwd_from
+            or event.via_bot_id
+            or getattr(event, "noforwards", False)
+            or time.time() - event.date.timestamp() > 90
+            or event.id <= self.newest.get(uid, 0)
+            or not self.ready
+        ):
+            return
+        raw = event.raw_text.strip()
+        quoted = getattr(event, "reply_to_msg_id", None)
+        match = re.fullmatch(r"(?is)(?:agent|yordamchi)\s*[,!:]\s*(.+)", raw)
+        if not match and quoted not in self.owner_replies:
+            return
+        text = (match[1] if match else raw).strip()
+        if (
+            not text
+            or text.startswith("/")
+            or SECRET.search(text)
+            or media.PRIVATE.search(text)
+            or permission_prompt(text)
+        ):
+            return
+        async with self.owner_lock:
+            if self.limited(uid) or event.id <= self.newest.get(uid, 0):
+                return
+            self.newest[uid] = event.id
+            self.activity[uid] = time.monotonic()
+            self.sent[uid].append(time.time())
+            self.sent[0].append(time.time())
+            chat = self.chats[uid].fresh(keep_alias=True)
+            if normalize(text) in {"xotirani tozala", "xotirani o'chir", "xotirani unut"}:
+                self.clear_memory(uid)
+                self.owner_replies.clear()
+                answer = "Shaxsiy savollaringiz xotirasini tozaladim."
+                save_turn = False
+            else:
+                identity = identity_reply(text)
+                answer = identity or calculate(text)
+                save_turn = not identity
+                history = list(self.history[uid])
+                if self.memory:
+                    try:
+                        history = await self.bounded(
+                            self.searches,
+                            select_history,
+                            self.memory.entries(uid, full=True),
+                            text,
+                            quoted,
+                        )
+                    except Exception:
+                        print("Owner history unavailable")
+                if not answer:
+                    answer = await self.respond(
+                        uid,
+                        text,
+                        history,
+                        "Egasi shaxsan sizga savol beryapti. Uning savoliga batafsil, aniq va foydali javob bering. Boshqa suhbatlarga kirishingiz yo‘q.",
+                        chat,
+                    )
+                if not answer or permission_prompt(answer):
+                    answer = (
+                        recall_locally(text, history)
+                        or local_turn(text, "", chat.topic, False, bool(history)).answer
+                        or "Hozir aniq javob ololmadim. Birozdan keyin urinib ko‘ring."
+                    )
+                    save_turn = False
+            answer = outgoing(natural(answer, text))
+            if not answer or (
+                answer != PRIVATE and (SECRET.search(answer) or media.PRIVATE.search(answer))
+            ):
+                return
+            peer = await event.get_input_chat()
+            reply = await self.send(uid, peer, answer)
+            rid = getattr(reply, "id", None)
+            if type(rid) is int:
+                self.owner_replies.append(rid)
+            self.mark_delivered(uid, event.id)
+            if save_turn and answer != PRIVATE:
+                chat.advance("answer")
+                chat.prev_answer, chat.last_answer = chat.last_answer, answer
+                self.history[uid].extend(message_pair(text, answer))
+                if self.memory:
+                    self.memory.append(uid, event.id, rid, text, answer, full=True)
+
     def owner_command(self, event):
         # Only new, typed outgoing messages in the owner's own Saved Messages can edit this profile.
         if (
@@ -451,7 +556,14 @@ class Agent:
         command, _, value = event.raw_text.strip().partition(" ")
         if command == "/profilni_tozala" and not value:
             self.profile = {}
-        elif command == "/uslub" and value in ("qisqa", "samimiy", "erkin", "sokin", "odatiy"):
+        elif command == "/uslub" and value in (
+            "qisqa",
+            "samimiy",
+            "erkin",
+            "sokin",
+            "odatiy",
+            "batafsil",
+        ):
             self.profile["style"] = value
         elif command == "/ommaviy" and "=" in value:
             key, _, fact = value.partition("=")
@@ -476,7 +588,7 @@ class Agent:
 
     def learn_style(self, uid, event):
         # Only compact style signals, scoped to this conversation. Never copy the owner's text.
-        t = event.raw_text.strip()
+        t = (event.raw_text or "").strip()
         if (
             uid not in self.archived
             or not t
@@ -492,8 +604,6 @@ class Agent:
             return
         tokens = normalize(t).split()
         signal = 0
-        if len(tokens) <= 9:
-            signal |= 1
         if {"sen", "senga", "seni", "qalesan", "qalaysan", "qandaysan", "yaxshimisan"} & set(tokens):
             signal |= 2
         if {"siz", "sizga", "sizni", "sizdan", "yaxshimisiz", "qalaysiz", "qandaysiz"} & set(tokens):
@@ -509,8 +619,6 @@ class Agent:
                 v for stamp, v in self.prefs.get(f"tone:{uid}", []) if time.time() - stamp < 30 * 86400
             ]
             if len(hints) >= 3:
-                if sum(bool(v & 1) for v in hints) >= len(hints) * 0.75:
-                    tone += " Egasi bu suhbatda juda qisqa yozadi. Imkon bo‘lsa bir gapda javob bering."
                 if sum(bool(v & 2) for v in hints) >= 2 and not any(v & 4 for v in hints):
                     tone += (
                         " Bu tanish suhbatdoshga egasi sen deb yozadi. Yaqin do‘stdek senlab gaplash."
@@ -539,11 +647,12 @@ class Agent:
         ]
         answer = ""
         try:
-            async with asyncio.timeout(17):
+            async with asyncio.timeout(25):
                 answer = await self.model_call(uid, text, history, tone)
                 if (
                     answer
-                    and repeated(answer, previous)
+                    and (repeated(answer, previous) or incomplete_answer(text, answer))
+                    and not SHORT_REQUEST.search(text)
                     and not calculate(text)
                     and not re.search(r"takrorla|qaytar|aynan|repeat|повтори", text, re.I)
                 ):
@@ -552,9 +661,13 @@ class Agent:
                         text,
                         history,
                         tone
-                        + " Oldingi javobga juda o‘xshab qoldi. So‘nggi xabarga bevosita javob bering. Faktni o‘zgartirmasdan boshqacha tushuntiring. Keraksiz kirishsiz yozing.",
+                        + " Savolni boshidan o‘qing. Javob takroriy yoki chala bo‘ldi. To‘g‘ridan-to‘g‘ri javob, sabab va bitta aniq misol keltiring. Savolning hamma qismlarini yoritib bering.",
                     )
-                    if alternate and not repeated(alternate, previous):
+                    if (
+                        alternate
+                        and not repeated(alternate, previous)
+                        and not incomplete_answer(text, alternate)
+                    ):
                         answer = alternate
         except (TimeoutError, OSError):
             pass
@@ -605,7 +718,21 @@ class Agent:
         if not event.is_private or not uid or uid == 777000:
             return
         if uid == self.client.me_id:
-            self.owner_command(event)
+            if (
+                not event.raw_text
+                or (uid, event.id) in self.own
+                or self.sending.get(uid) == event.raw_text
+            ):
+                return
+            if event.raw_text.strip().startswith("/"):
+                self.owner_command(event)
+            else:
+                try:
+                    await self.ask_owner(event)
+                except errors.FloodWaitError as exc:
+                    self.block_until = time.time() + exc.seconds
+                except Exception as exc:
+                    print("Owner reply unavailable", type(exc).__name__)
             return
         if event.out and ((uid, event.id) in self.own or self.sending.get(uid) == event.raw_text):
             return
@@ -639,6 +766,7 @@ class Agent:
         if stale and (event.out or cmd not in ("/off", "/forget", "/stop")):
             return
         if event.out:
+            self.lookup_locks.pop(uid, None)
             for lookup in self.lookups.pop(uid, set()):
                 lookup.cancel()
         else:
@@ -646,7 +774,8 @@ class Agent:
             lookup = asyncio.current_task()
             self.lookups[uid].add(lookup)
             try:
-                async with asyncio.timeout(6):
+                # Keep Telegram arrival order within a chat even on a slow first sender lookup.
+                async with self.lookup_locks[uid], asyncio.timeout(6):
                     user = await event.get_sender()
             except asyncio.CancelledError:
                 if lookup in self.lookups.get(uid, ()):
@@ -660,6 +789,7 @@ class Agent:
                     active.discard(lookup)
                     if not active:
                         self.lookups.pop(uid, None)
+                        self.lookup_locks.pop(uid, None)
             if (
                 not user
                 or user.bot
@@ -756,8 +886,13 @@ class Agent:
         ):
             self.record_line(event, text)
             prior = self.pending.get(uid, [])
-            self.pending_ids[uid] = ((self.pending_ids.get(uid, []) if prior else []) + [event.id])[-4:]
-            batch = (prior + [text])[-4:]
+            batch = prior + [text]
+            ids = (self.pending_ids.get(uid, []) if prior else []) + [event.id]
+            size = sum(map(len, batch)) + len(batch) - 1
+            while len(batch) > 1 and size > 24000:
+                size -= len(batch.pop(0)) + 1
+                ids.pop(0)
+            self.pending_ids[uid] = ids
             self.pending[uid] = batch
             text = "\n".join(batch)
         else:
@@ -925,7 +1060,7 @@ class Agent:
             topic = "emotion"
         elif identity:
             answer = identity
-        elif SECRET.search(text) or media.PRIVATE.search(text) or len(text) > 8192:
+        elif SECRET.search(text) or media.PRIVATE.search(text) or len(text) > 24000:
             answer = SAFE
         elif getattr(source, "voice", None):
             answer = "Ovozli xabarni tinglay olmayman. Qisqacha yozib yuborasizmi?"
@@ -981,24 +1116,6 @@ class Agent:
                 if not answer and turn.answer and not (ai_on and plain):
                     answer, topic = turn.answer, turn.topic
                 if not answer:
-                    if (
-                        ai_on
-                        and chat.topic == "analyze"
-                        and plain
-                        and not turn.answer
-                        and "?" not in text
-                        and not calculate(text)
-                    ):
-                        text = "Quyidagi matnni qisqacha tahlil qiling:\n" + text
-                    elif (
-                        ai_on
-                        and chat.topic == "translate"
-                        and plain
-                        and not turn.answer
-                        and "?" not in text
-                        and not calculate(text)
-                    ):
-                        text = "Tarjima so‘rovi:\n" + text
                     if ai_on and plain and (exact := calculate(text)):
                         answer = exact
                         topic = "answer"
@@ -1039,6 +1156,10 @@ class Agent:
                                 )
                             elif turn.topic == "analyze":
                                 tone += "Tahlil qilinadigan material yuborilmagan. Bitta sodda savol bering."
+                        if chat.topic == "translate":
+                            tone += " Oldin tarjima so‘ralgan. Yangi xabar boshqa mavzuga o‘tsa, yangi savolga javob bering."
+                        elif chat.topic == "analyze":
+                            tone += " Oldin tahlil so‘ralgan. Yangi xabarda alohida savol bo‘lsa, uni tahlil uchun matn deb olmang."
                         if chat.topic in {
                             "greeting",
                             "how",
@@ -1160,7 +1281,7 @@ class Agent:
             and answer not in (SAFE, PRIVATE)
             and not SECRET.search(text)
             and not media.PRIVATE.search(text)
-            and len(text) <= 8192
+            and len(text) <= 24000
             and not restricted(answer)
             and not media.PRIVATE.search(answer)
         ):

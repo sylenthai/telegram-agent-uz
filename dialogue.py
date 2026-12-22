@@ -317,10 +317,12 @@ def select_history(entries, question, quoted=None, *, budget=24000):
     )
     recent = []
     ranked = []
-    direct = first = None
+    direct = first = owner = None
     remaining = budget
     for i, (mid, rid, ask, reply) in enumerate(entries):
         entry = (mid, rid, ask, reply)
+        if owner is None and not ask and reply.startswith("[Egasi yozgan] "):
+            owner = entry
         if quoted and quoted in (mid, rid):
             direct = entry
         if remaining > 0:
@@ -333,7 +335,7 @@ def select_history(entries, question, quoted=None, *, budget=24000):
                 if len(ranked) > 64:
                     heapq.heappop(ranked)
         first = entry
-    wanted = [direct, first if recall_start else None, *recent[:2]]
+    wanted = [direct, first if recall_start else None, *recent[:2], owner]
     wanted.extend(e for _, e in sorted(ranked, reverse=True))
     wanted.extend(recent[2:])
     chosen = {}

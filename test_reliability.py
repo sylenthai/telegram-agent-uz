@@ -307,3 +307,121 @@ class Reliability(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("PRIVATE-DETAIL", buf.getvalue())
         self.assertNotIn("Mening ismim", buf.getvalue())
         self.client.send_message.assert_awaited_once()
+
+    async def test_saved_messages_only_when_addressed(self):
+        for i, txt in enumerate(
+            ["Mening kundaligim", "Agent, parol 123456", "Ish uchun qayd", "Agentlik kelishuvi"], 1
+        ):
+            await self.a.handle(msg(i, txt, uid=9, out=True))
+        await self.a.handle(msg(5, "Agent, sir", uid=9, out=True, fwd_from=True))
+        self.model.assert_not_called()
+        self.client.send_message.assert_not_called()
+        self.model.return_value = "Birinchi mavzu bog‘dorchilik edi."
+        await self.a.handle(msg(6, "Agent, bog‘dorchilik mavzusini eslab qol", uid=9, out=True))
+        self.model.assert_called_once()
+        self.assertEqual(self.client.send_message.call_args.args[0], 9)
+        await self.a.handle(msg(555, "Agent, matn", uid=9, out=True))
+        self.model.assert_called_once()
+        self.model.return_value = "Pomidor ekishdan boshlang."
+        await self.a.handle(msg(7, "Qanday boshlayman?", uid=9, out=True, reply_to_msg_id=555))
+        self.assertIn("bog‘dorchilik", str(self.model.call_args.args[1]))
+        self.assertNotIn("kundaligim", str(self.model.call_args.args[1]))
+        await self.a.handle(msg(8, "Nima haqida yozgandim?", uid=42))
+        self.assertNotIn("bog‘dorchilik", str(self.model.call_args.args[1]))
+        await self.a.handle(msg(9, "Agent, xotirani tozala", uid=9, out=True))
+        self.assertFalse(list(self.memory.entries(9, full=True)))
+        self.assertTrue(list(self.memory.entries(42, full=True)))
+
+    async def test_long_burst_preserves_first_instruction(self):
+        parts = ["Birinchi savol", "Malina", "olma", "anor", "uzum", "qovun", "oxirgi savol"]
+        await asyncio.gather(*(self.a.handle(msg(i, t)) for i, t in enumerate(parts, 1)))
+        self.assertEqual(self.model.call_args.args[0].splitlines(), parts)
+        self.assertFalse(self.model.call_args.args[1])
+        self.client.send_message.assert_awaited_once()
+        self.assertEqual(len(list(self.memory.entries(42, full=True))), len(parts))
+
+    async def test_multi_question_expanded_without_changing_facts(self):
+        topic = "Birinchi savol qanday ishlaydi? Ikkinchi savol nega muhim?"
+        expected = "Birinchi savol usulga tegishli. Ikkinchisi uning maqsadini so‘raydi. Masalan, rejani tuzish usuli bilan uni tuzish sababi ikki alohida masala."
+        self.model.side_effect = ["Tushundim.", expected]
+        await self.a.handle(msg(20, topic))
+        self.assertEqual(self.client.send_message.call_args.args[1], expected)
+        self.assertEqual(self.model.call_count, 2)
+        self.assertEqual(self.model.call_args.args[0], topic)
+        self.assertIn("hamma", self.model.call_args.args[2])
+
+    async def test_short_user_preference_and_correction(self):
+        self.model.return_value = "Yashil."
+        await self.a.handle(msg(1, "Faqat rangini ayt. Qisqacha tushuntir."))
+        self.model.assert_called_once()
+        choice = flash.payload("Meni tushunmading, qayta tushuntir", [], "", None)
+        self.assertIn("tuzatishga", choice["messages"][0]["content"])
+        self.assertGreater(choice["max_tokens"], 1100)
+        self.assertNotIn("bir yoki ikki qisqa", choice["messages"][0]["content"])
+
+    async def test_owner_reply_recalled_for_next_incoming_question(self):
+        await self.a.handle(msg(1, "Avval juma kuni deb aytgandim", out=True))
+        await self.a.handle(msg(2, "Yo‘q, yakshanbaga o‘zgardi", out=True))
+        await self.a.handle(msg(3, "Qaysi kunga o‘zgargandi?"))
+        ctx = self.model.call_args.args[1]
+        self.assertIn("yakshanbaga", ctx[-1]["content"])
+        self.assertEqual(ctx[-1]["role"], "assistant")
+        self.assertIn("Egasi yozgan", ctx[-1]["content"])
+
+    async def test_does_not_convert_followup_to_translation_input(self):
+        self.a.chats[42].advance("translate")
+        await self.a.handle(msg(1, "Endi yomg‘ir qanday paydo bo‘lishini ayting"))
+        self.assertTrue(self.model.call_args.args[0].startswith("Endi yomg‘ir"))
+
+    def test_complete_sentences_preserved_for_long_model_output(self):
+        raw = ("Sodda izoh va mazmunli misol. " * 160) + "oxiri chala"
+        with patch.object(
+            flash,
+            "request",
+            return_value={"choices": [{"finish_reason": "length", "message": {"content": raw}}]},
+        ):
+            result = flash.Flash("dummy")("Batafsil yoz", [], "")
+        self.assertTrue(result.endswith("."))
+        self.assertGreater(len(result), 3500)
+        self.assertLess(len(result), 4000)
+
+    async def test_sender_lookup_cannot_drop_earlier_part(self):
+        first = msg(10, "Matnni nemis tiliga tarjima qiling")
+        sender = first.get_sender.return_value
+
+        async def slow_lookup():
+            await asyncio.sleep(0.04)
+            return sender
+
+        first.get_sender.side_effect = slow_lookup
+        await asyncio.gather(self.a.handle(first), self.a.handle(msg(11, "Bu mening kitobim.")))
+        self.assertEqual(
+            self.model.call_args.args[0].splitlines(), [first.raw_text, "Bu mening kitobim."]
+        )
+        self.client.send_message.assert_awaited_once()
+
+    async def test_saved_question_during_send_is_not_dropped(self):
+        self.a.sending[9] = "Kitob qizil edi."
+        await self.a.handle(msg(1, "Agent, endi boshqa savolim bor.", uid=9, out=True))
+        self.model.assert_called_once()
+        self.client.send_message.assert_awaited_once()
+
+    async def test_direct_question_with_no_text(self):
+        await self.a.handle(msg(1, None, uid=9, out=True, media=Obj()))
+        self.model.assert_not_called()
+        self.client.send_message.assert_not_called()
+
+    def test_repeated_punctuation_is_not_a_second_question(self):
+        self.assertFalse(agent.incomplete_answer("Yaxshimisiz? 8 karra 9 qancha???", "72."))
+        self.assertTrue(
+            agent.incomplete_answer(
+                "Nega yomg‘ir yog‘adi? Bulutlar qanday paydo bo‘ladi?", "Yog‘in bo‘ladi."
+            )
+        )
+        self.assertTrue(agent.incomplete_answer("Koproq misol keltiring", "Mayli."))
+
+    def test_plain_telegram_text_preserves_math_and_list_structure(self):
+        answer = "**1. Takrorlash (2 daqiqa).**\n\n*borrow* — qarz olmoq. 2**3 + 4*5."
+        expected = "1. Takrorlash (2 daqiqa).\n\nborrow — qarz olmoq. 2**3 + 4*5."
+        self.assertEqual(agent.natural(answer, "Reja tuz"), expected)
+        self.assertEqual(agent.natural(answer, "Markdown yoz"), answer)

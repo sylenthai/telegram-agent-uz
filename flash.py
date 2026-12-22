@@ -8,7 +8,7 @@ import threading
 from collections import deque
 from types import SimpleNamespace
 
-from brain import GUIDE, SECRET, acceptable
+from brain import GUIDE, SECRET, acceptable, response_guide, DETAILED_REQUEST, multiple_questions
 import media
 
 MODEL = "deepseek-flash"
@@ -31,7 +31,7 @@ def request(host, path, data=None, key=None):
     if key:
         headers["Authorization"] = "Bearer " + key
     conn = http.client.HTTPSConnection(
-        host, timeout=30 if host == "api.telegram.org" else (6 if host == "api.groq.com" else 7)
+        host, timeout=30 if host == "api.telegram.org" else (8 if host == "api.groq.com" else 15)
     )
     try:
         conn.request(
@@ -86,15 +86,20 @@ def payload(text, history, tone, attachment, other=False):
         if len(message["content"]) <= budget and message["content"]:
             keep.append(message)
             budget -= len(message["content"]) + 12
+    guide = response_guide(text)
     messages = [
-        dict(role="system", content=GUIDE + "\nOhang: " + tone),
+        dict(role="system", content=GUIDE + "\nOhang: " + tone + "\n" + guide),
         *reversed(keep),
         dict(role="user", content=content),
     ]
     if other:
         return dict(model=BACKUP, reasoning_effort="none", max_completion_tokens=800, messages=messages)
     return dict(
-        model=MODEL, thinking={"type": "disabled"}, max_tokens=1100, messages=messages, stream=False
+        model=MODEL,
+        thinking={"type": "disabled"},
+        max_tokens=2400 if DETAILED_REQUEST.search(text) or multiple_questions(text) else 1600,
+        messages=messages,
+        stream=False,
     )
 
 
@@ -142,9 +147,17 @@ class Flash:
                 choice = out["choices"][0]
                 if choice.get("finish_reason") == "content_filter" or choice["message"].get("refusal"):
                     return ""
-                if choice.get("finish_reason") not in (None, "stop"):
+                finish = choice.get("finish_reason")
+                if finish not in (None, "stop", "length"):
                     continue
                 answer = (choice["message"]["content"] or "").strip()
+                if len(answer) > 4000 or finish == "length":
+                    # Prefer a complete sentence to discarding a useful answer or ending mid-word.
+                    clipped = answer[:3930]
+                    boundary = max(
+                        (m.end() for m in re.finditer(r"[.!?](?=\s|$)|\n\n", clipped)), default=0
+                    )
+                    answer = clipped[:boundary].strip() if boundary else ""
                 if answer:
                     return answer if acceptable(answer) and not media.PRIVATE.search(answer) else ""
             except ServiceError as exc:

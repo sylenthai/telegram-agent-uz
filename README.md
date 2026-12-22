@@ -30,7 +30,7 @@ Kalitlar %LOCALAPPDATA%\TelegramAgentUZ\deepseek.bin faylida Windows DPAPI bilan
 - Oddiy yozishmalarda faollashtirish haqida eslatma chiqmaydi. /help yoki «AIni yoq» faqat so‘ralganda izoh beradi. Shu izohni belgilab «Ha» deb javob berish yoki unga bosh barmoq yuqoriga reaksiyasini qo‘yish AI’ni shu chat uchun yoqadi. Alohida yozilgan «Ha» sozlamani o‘zgartirmaydi. /off yoki «AIni o‘chir» AI’ni o‘chiradi. /stop avtojavoblarni to‘xtatadi. /start to‘xtagan chatni oddiy rejimda davom ettiradi. Faol chatga /start yuborish uning xotirasini o‘chirmaydi. [Telegram ma’lumotlardan foydalanish shartlari](https://telegram.org/tos/content-licensing) va [API qoidalari](https://core.telegram.org/api/terms)ni tekshiring. Tegishli foydalanuvchilarning aniq roziligi kerak. Bu o‘zi Telegram istisno berganini anglatmaydi.
 - Eski Telegram tarixi yuklanmaydi. Windows rejimida suhbat tarixi vaqtinchalik. Railway xotirasi quyida tushuntirilgan. Maxfiy ma’lumot filtrlari barcha holatlarni ushlay olmaydi. AI ham xato qilishi mumkin.
 - Shaxsiy akkauntdagi agent ayrim hazil, minnatdorchilik va xushxabarlarga matn o‘rniga Telegram reaksiyasini qo‘yishi mumkin. Bir chatda ikki reaksiya orasida kamida 90 soniya bor. Savol, jiddiy mavzu va oddiy salomlashuvga reaksiya qo‘yilmaydi.
-- Guruh, kanal, bot va Telegramning 777000 xizmat chatiga javob berilmaydi. 90 soniyadan eski xabarlar tashlab ketiladi. DeepSeek so‘rovi boshlanishidan oldin 140 millisoniya ichida ketma-ket kelgan 4 tagacha oddiy matn bitta javob uchun birlashtiriladi. Agent qayta ulanganida yaqinda javob berilgan xabarlarni takroran qayta ishlamaslik uchun chat va oxirgi xabar raqamidan foydalanadi. Ism bilan murojaat har 30 daqiqada ko‘pi bilan bir marta ishlatiladi. Siz javob bergan xabarga tayyorlanayotgan javob bekor qilinadi. Navbatdagi shaxsiy xabarga kontaktda bor-yo‘qligidan qat’i nazar darhol ishlov beriladi. Limit daqiqada bitta chatga 15 ta, jami 60 ta javob. AI band yoki javobsiz bo‘lsa oddiy rejim ishlaydi.
+- Guruh, kanal, bot va Telegramning 777000 xizmat chatiga javob berilmaydi. 90 soniyadan eski xabarlar tashlab ketiladi. DeepSeek so‘rovi boshlanishidan oldin 140 millisoniya ichida ketma-ket kelgan oddiy matnlar 24 000 belgi doirasida bitta javob uchun birlashtiriladi. Agent qayta ulanganida yaqinda javob berilgan xabarlarni takroran qayta ishlamaslik uchun chat va oxirgi xabar raqamidan foydalanadi. Ism bilan murojaat har 30 daqiqada ko‘pi bilan bir marta ishlatiladi. Siz javob bergan xabarga tayyorlanayotgan javob bekor qilinadi. Navbatdagi shaxsiy xabarga kontaktda bor-yo‘qligidan qat’i nazar darhol ishlov beriladi. Limit daqiqada bitta chatga 15 ta, jami 60 ta javob. AI band yoki javobsiz bo‘lsa oddiy rejim ishlaydi.
 - API kalitlari, sessiya va chat sozlamalari %LOCALAPPDATA%\TelegramAgentUZ papkasida Windows DPAPI bilan shifrlanadi. Shu Windows foydalanuvchisi nomidan ishlaydigan dasturlar ularni o‘qishi mumkin. Papkani ulashmang. Telegram kodi va 2FA paroli saqlanmaydi. Git uchun faqat belgilangan fayllar ochiq. GitHub agentni ishlatmaydi.
 
 ## Tekshiruv
@@ -75,12 +75,18 @@ To‘liq rejimda yoqilgan vaqtdan keyingi oddiy matnlar, jumladan egasining shu 
 
 «Xotirani tozala» yoki /forget shu chat xotirasini o‘chiradi. /off va /stop ham xotirani o‘chiradi. Telegramdagi asl yozishmalar o‘zgarmaydi. Telegramdan xabarni o‘chirish agentdagi nusxani o‘chirmaydi.
 
+## Egasi bilan shaxsiy suhbat
+
+**Saqlangan xabarlar** (Saved Messages) ichida «Agent, bug‘lanish va qaynashning farqini ikkita misolda tushuntir» yoki «Yordamchi, ...» deb yozing. Shu seansda agent javobini belgilab javob yozsangiz, murojaatni takrorlash shart emas. Oddiy qaydlar, boshqa joydan ulashilgan xabarlar va maxfiy deb topilgan matnlar modelga yuborilmaydi. Agentga atalgan savollar AI xizmatiga yuboriladi. Railway’da xotira sozlangan bo‘lsa, shaxsiy suhbat boshqa chatlardan alohida shifrlanadi. «Agent, xotirani tozala» faqat shaxsiy savol-javoblar xotirasini o‘chiradi.
+
 ## Javob uslubi va egasi haqidagi ochiq ma’lumotlar
 
-Kengaytirilgan xotira yoqilgan chatda egasining so‘nggi 12 ta qo‘lda yozgan xabaridan faqat qisqalik va senlash yoki sizlash belgilari olinadi. Uslub sozlamasida matn saqlanmaydi. Uslub boshqa kontaktga o‘tmaydi. Agent o‘zini egasining yordamchisi sifatida tanishtiradi, u kishining nomidan va’da bermaydi.
+AI yoqilgan suhbatda agent savolning barcha qismlariga javob berishga va oxirgi tuzatishni hisobga olishga harakat qiladi. Izohli savollarda odatda 4–7 ta gap, batafsil so‘ralganda misollar va amaliy qadamlar bilan bir necha xatboshi yozadi. «Qisqacha» deb so‘rash mumkin. Salomlashuv va sodda javoblar qisqa qoladi. Javob chala yoki takroriy ko‘rinsa, agent uni bir marta qayta so‘rashi mumkin.
+
+Kengaytirilgan xotira yoqilgan chatda egasining so‘nggi 12 ta qo‘lda yozgan xabaridan faqat senlash yoki sizlash belgilari olinadi. Uslub sozlamasida matn saqlanmaydi. Uslub boshqa kontaktga o‘tmaydi. Agent o‘zini egasining yordamchisi sifatida tanishtiradi, u kishining nomidan va’da bermaydi.
 
 Quyidagi ixtiyoriy buyruqlarni faqat shaxsiy akkauntingizning **Saved Messages** chatiga yozing. Railway’da xotira kaliti kerak. Buyruqlarga alohida javob yuborilmaydi.
 
-- `/uslub erkin` yozish uslubini tanlaydi. Boshqa qiymatlar `qisqa`, `samimiy`, `sokin`, `odatiy`.
+- `/uslub erkin` yozish uslubini tanlaydi. Boshqa qiymatlar `batafsil`, `qisqa`, `samimiy`, `sokin`, `odatiy`.
 - `/ommaviy kasb=Muhandis` shu ma’lumotni tegishli savolda AI va istalgan suhbatdoshga ulashishga ruxsat beradi. Faqat ommaviy ma’lumot kiriting. Maydonlar `kasb`, `ish vaqti`, `shahar`, `til`, `xizmat`, `qiziqish`.
 - `/ommaviy kasb=` profil maydonini olib tashlaydi. `/profilni_tozala` egasining uslub sozlamasi va ochiq profilini o‘chiradi. Allaqachon yuborilgan javoblarni yoki alohida chat tarixini o‘chirmaydi.
