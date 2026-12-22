@@ -10,6 +10,15 @@ import agent
 from brain import address, basic, local_ai, acceptable, tone_for
 
 
+def image_fixture(fmt="PNG"):
+    from io import BytesIO
+    from PIL import Image
+
+    buf = BytesIO()
+    Image.new("RGB", (16, 12), "red").save(buf, fmt)
+    return buf.getvalue()
+
+
 def msg(i, text="Salom", uid=42, **kw):
     user = Obj(id=uid, first_name="Oyijon", contact=True, bot=False, deleted=False, is_self=False)
     data = dict(
@@ -326,7 +335,7 @@ class Checks(unittest.IsolatedAsyncioTestCase):
                 media.payload(ext, data)
         self.assertEqual(media.payload(".pdf", b"%PDF-1.5\n%%EOF")["type"], "input_file")
         self.assertEqual(media.payload(".csv", b"a,b\n1,2")["type"], "input_text")
-        self.assertEqual(media.payload(".jpg", b"\xff\xd8\xffabc\xff\xd9")["type"], "input_image")
+        self.assertEqual(media.payload(".jpg", image_fixture("JPEG"))["type"], "input_image")
 
     async def test_media_permission(self):
         from unittest.mock import Mock
@@ -973,7 +982,7 @@ class Checks(unittest.IsolatedAsyncioTestCase):
     def test_image_format_and_local_document(self):
         import flash, media
 
-        pic = media.payload(".png", b"\x89PNG\r\n\x1a\n1234IHDRx")
+        pic = media.payload(".png", image_fixture())
         out = flash.payload("Rasm", [], "", pic)
         self.assertTrue(
             out["messages"][-1]["content"][1]["image_url"]["url"].startswith("data:image/png;base64,")

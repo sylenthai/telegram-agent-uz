@@ -1,0 +1,309 @@
+"""Regression tests use temporary stores and simulated Telegram clients only."""
+
+import asyncio
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock, patch
+from types import SimpleNamespace as Obj
+
+import agent
+import flash
+import media
+import privacy
+from test_agent import msg
+
+
+class Reliability(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.state = self.root / "prefs.bin"
+        state_patch = patch.object(agent, "STATE", self.state)
+        state_patch.start()
+        self.addCleanup(state_patch.stop)
+        self.client = Obj(me_id=9, send_message=AsyncMock(return_value=Obj(id=555)))
+        self.memory = privacy.Memory(self.root, os.urandom(32), 9)
+        self.prefs = {"42": "flash-enabled-v3", "archive:42": True, "full:42": True}
+        self.model = Mock(return_value="Mayli, tushundim.")
+        self.a = self.restart()
+
+    def restart(self):
+        return agent.Agent(self.client, self.prefs.copy(), True, self.model, self.state, self.memory)
+
+    async def test_start_does_not_erase_active_chat(self):
+        self.memory.append(42, 2, 3, "Qizil kitob", "Ha.", full=True)
+        await self.a.handle(msg(4, "/start"))
+        self.assertIn(42, self.a.full)
+        self.assertEqual(list(self.memory.entries(42, full=True))[0][2], "Qizil kitob")
+
+    async def test_invalid_sender_cannot_change_settings_or_enter_transcript(self):
+        m = msg(1, "Mening ismim Ozod")
+        m.get_sender.return_value.bot = True
+        await self.a.handle(m)
+        self.assertFalse(list(self.memory.entries(42, full=True)))
+        m = msg(2, "/off")
+        m.get_sender.return_value.id = 99
+        await self.a.handle(m)
+        self.assertIn(42, self.a.ai)
+        self.client.send_message.assert_not_called()
+
+    async def test_ignored_message_does_not_cancel_work(self):
+        await asyncio.gather(
+            self.a.handle(msg(1, "Salom")), self.a.handle(msg(2, "x", noforwards=True))
+        )
+        self.client.send_message.assert_awaited_once()
+
+    async def test_duplicate_after_reconnect_and_independent_chats(self):
+        await self.a.handle(msg(1, "Salom"))
+        b = self.restart()
+        await b.handle(msg(1, "Salom"))
+        await b.handle(msg(1, "Salom", uid=44))
+        self.assertEqual([c.args[0] for c in self.client.send_message.call_args_list], [42, 44])
+        self.assertEqual(list(self.memory.entries(42, full=True))[0][3], "Mayli, tushundim.")
+
+    async def test_stale_commands_and_newer_input(self):
+        await self.a.handle(msg(5, "/start", date=Obj(timestamp=lambda: 0)))
+        await self.a.handle(msg(4, "Savol"))
+        self.client.send_message.assert_awaited_once()
+        self.assertIn(42, self.a.full)
+
+    async def test_one_bad_archive_row_does_not_hide_others(self):
+        self.memory.append(42, 1, 2, "Birinchi gap", "Bo‘ldi.", full=True)
+        self.memory.append(42, 3, 4, "Ikkinchi gap", "Ha.", full=True)
+        with self.memory._db() as db:
+            db.execute("UPDATE transcript SET sealed=? WHERE id=3", (b"damaged",))
+        await self.a.handle(msg(5, "Birinchi gapim nima edi?"))
+        self.assertIn("Birinchi gap", str(self.model.call_args.args[1]))
+        self.assertNotIn("Ikkinchi gap", str(self.model.call_args.args[1]))
+
+    async def test_rapid_messages_use_one_request(self):
+        self.a.model = flash.Flash("dummy")
+        response = {"choices": [{"message": {"content": "Yaxshi."}, "finish_reason": "stop"}]}
+        with patch.object(flash, "request", return_value=response) as request:
+            jobs = []
+            for i, t in enumerate(("Menga", "bir savol", "bo‘yicha yordam kerak"), 1):
+                jobs.append(asyncio.create_task(self.a.handle(msg(i, t))))
+                await asyncio.sleep(0.025)
+            await asyncio.gather(*jobs)
+            request.assert_called_once()
+            self.assertEqual(
+                request.call_args.args[2]["messages"][-1]["content"],
+                "Menga\nbir savol\nbo‘yicha yordam kerak",
+            )
+            self.client.send_message.assert_awaited_once()
+
+    async def test_follow_up_immediately_after_photo(self):
+        data = b"Olma va anor"
+
+        async def read(*args, **kwargs):
+            yield data
+
+        self.client.iter_download = read
+        self.a.cloud = True
+        info = Obj(name="test.txt", size=len(data), mime_type="text/plain")
+        event = msg(1, "", document=True, photo=None, file=info, media=Obj())
+        await asyncio.gather(
+            self.a.handle(event), self.a.handle(msg(2, "Bu yerda nechta meva bor?", reply_to_msg_id=1))
+        )
+        self.assertEqual(len(self.model.call_args.args), 4)
+        self.assertIn("Olma", self.model.call_args.args[3]["text"])
+        self.client.send_message.assert_awaited_once()
+
+    async def test_file_expiry_cannot_be_extended_by_questions(self):
+        self.a.cloud = True
+        self.a.chats[42].advance("file")
+        self.a.chats[42].last_file = msg(
+            1, "", document=True, media=Obj(), date=Obj(timestamp=lambda: time.time() - 310)
+        )
+        with patch.object(self.a, "analyze", new=AsyncMock(return_value="Eskirgan.")) as analyze:
+            await self.a.handle(msg(2, "Tahlil qil"))
+            analyze.assert_not_awaited()
+
+    async def test_cross_account_settings(self):
+        foreign = Obj(me_id=11, send_message=AsyncMock())
+        a = agent.Agent(foreign, {"owner_id": 9, **self.prefs}, True, self.model, self.state)
+        self.assertNotIn(42, a.ai)
+        self.assertFalse(a.full)
+
+    async def test_model_absent_falls_back_without_request(self):
+        with patch.object(flash, "request") as call:
+            self.a.model = flash.Flash()
+            await self.a.handle(msg(2, "Yetti karra uch nechchi?"))
+            call.assert_not_called()
+            self.assertEqual(self.client.send_message.call_args.args[1], "21.")
+
+    async def test_invalid_secret_is_not_relayed_or_recalled(self):
+        for i, text in enumerate(["gsk_" + "x" * 38, "ghp_" + "t" * 36, "Bearer " + "s" * 30], 1):
+            await self.a.handle(msg(i, text))
+        self.model.assert_not_called()
+        self.assertFalse(list(self.memory.entries(42, full=True)))
+
+    async def test_incoming_sticker_not_reacted_to_as_question(self):
+        await self.a.handle(msg(1, "", media=Obj(), sticker=True))
+        self.model.assert_not_called()
+        self.client.send_message.assert_awaited_once()
+
+    async def test_outgoing_reply_cancels_model_without_backup(self):
+        import threading
+
+        started = threading.Event()
+        finish = threading.Event()
+
+        def blocked(*args):
+            started.set()
+            finish.wait(3)
+            raise TimeoutError()
+
+        self.a.model = flash.Flash("primary", "other")
+        with patch.object(flash, "request", side_effect=blocked) as req, patch("builtins.print"):
+            task = asyncio.create_task(self.a.handle(msg(1, "Qanday yordam berasan?")))
+            try:
+                self.assertTrue(await asyncio.to_thread(started.wait, 2))
+                await self.a.handle(msg(2, "O‘zim yozaman", out=True))
+                await task
+                self.assertTrue(self.a.inflight)
+                self.client.send_message.assert_not_called()
+            finally:
+                finish.set()
+                await self.a.close()
+            req.assert_called_once()
+            self.assertFalse(self.a.inflight)
+
+    async def test_rate_limit_retry_after_and_backoff(self):
+        model = flash.Flash("primary", "other")
+        ok = {"choices": [{"message": {"content": "Mayli."}}]}
+        with (
+            patch.object(
+                flash, "request", side_effect=[flash.ServiceError("Flash HTTP 429", 90), ok, ok, ok]
+            ) as req,
+            patch("builtins.print"),
+        ):
+            before = time.monotonic()
+            self.assertTrue(model("Salom", [], "", backup=True))
+            self.assertGreaterEqual(model.retry_at, before + 90)
+            self.assertTrue(model("Yangi mavzu", [], "", backup=True))
+            self.assertEqual(req.call_args.args[0], "api.groq.com")
+            with patch("flash.time.monotonic", return_value=model.retry_at + 2):
+                self.assertTrue(model("Yangi mavzu", [], "", backup=True))
+                self.assertEqual(req.call_args.args[0], "api.deepseek.com")
+
+    async def test_no_private_image_upload_or_metadata(self):
+        from PIL import Image, PngImagePlugin
+        import io, base64
+
+        buf = io.BytesIO()
+        metadata = PngImagePlugin.PngInfo()
+        metadata.add_text("Comment", "TEST PRIVATE COMMENT")
+        Image.new("RGB", (30, 20), "white").save(buf, "PNG", pnginfo=metadata)
+        raw = buf.getvalue()
+        clean = media.payload(".png", raw)
+        self.assertNotIn(b"TEST PRIVATE COMMENT", base64.b64decode(clean["image_url"].split(",")[1]))
+        with self.assertRaises(ValueError):
+            media.payload(".png", raw[:23])
+        with self.assertRaises(ValueError):
+            media.payload(".jpg", raw)
+
+        async def download(*args, **kwargs):
+            yield raw
+
+        self.client.iter_download = download
+        self.a.cloud = True
+        info = Obj(name="image.png", size=len(raw), mime_type="image/png")
+        m = msg(10, "", photo=True, document=None, file=info, media=Obj())
+        with patch("media._run_reader", return_value="SMS kod 123456"):
+            await self.a.handle(m)
+        self.model.assert_not_called()
+        self.assertIn("maxfiy", self.client.send_message.call_args.args[1])
+        self.assertFalse(list(self.memory.entries(42, full=True)))
+
+    async def test_payment_key_in_file_stops_before_network(self):
+        data = b"Bearer " + b"x" * 22
+        with self.assertRaises(PermissionError):
+            media.prepare(".txt", data)
+
+    async def test_production_settings_migration_and_account_binding(self):
+        import worker
+
+        original = {"42": "flash-enabled-v3", "full:42": True, "archive:42": True}
+        with patch.object(agent.sys, "platform", "linux"):
+            agent.save(self.state, original)
+            prefs = worker.load_preferences(self.memory, 9)
+            self.assertEqual(prefs["42"], original["42"])
+            self.assertEqual(agent.load(self.state), {"owner_id": 9, "encrypted": True})
+            self.assertNotIn(
+                b"flash-enabled", (self.memory.folder / "preferences.bin.aead").read_bytes()
+            )
+            self.assertEqual(worker.load_preferences(self.memory, 9), prefs)
+            b = agent.Agent(self.client, prefs, True, self.model, self.state, self.memory)
+            await b.handle(msg(3, "/off"))
+            self.assertEqual(worker.load_preferences(self.memory, 9)["42"], "disabled")
+            second = privacy.Memory(self.root, os.urandom(32), 10)
+            self.assertNotIn("42", worker.load_preferences(second, 10))
+            with self.assertRaises(RuntimeError):
+                worker.load_preferences(None, 9)
+            self.assertEqual(worker.load_preferences(self.memory, 9)["42"], "disabled")
+
+    async def test_prune_does_not_lose_archive(self):
+        await self.a.handle(msg(1, "Malina rangli daftar."))
+        self.a.last_cleanup -= 1900
+        self.a.activity[42] -= 1900
+        self.a.prune_idle()
+        self.assertNotIn(42, self.a.chats)
+        self.assertNotIn(42, self.a.history)
+        self.assertTrue(self.a.full)
+        self.assertIn("Malina", str(self.a.context(42, "Daftar rangini ayt")))
+
+    async def test_wont_answer_twice_if_receipt_survives_worker_restart(self):
+        self.memory.delivered(42, 105)
+        new = self.restart()
+        await new.handle(msg(104, "salom"))
+        await new.handle(msg(105, "salom"))
+        self.client.send_message.assert_not_called()
+        await new.handle(msg(106, "Xabar"))
+        self.client.send_message.assert_awaited_once()
+        with patch("privacy.time.time", return_value=time.time() + 200):
+            self.assertFalse(self.memory.recent_deliveries())
+
+    async def test_only_safe_calculation_skips_model(self):
+        await self.a.handle(msg(1, "8 × 9"))
+        self.model.assert_not_called()
+        self.assertEqual(self.client.send_message.call_args.args[1], "72.")
+        await self.a.handle(msg(2, "Nega 8 × 9 shunday?"))
+        self.model.assert_called_once()
+        self.assertIn("72.", str(self.model.call_args.args[1]))
+
+    def test_linux_reader_sandbox(self):
+        import sys
+
+        if sys.platform != "linux":
+            # On Windows this path is unavailable and must return no OCR data.
+            self.assertEqual(media._run_reader(["tesseract", "stdin", "stdout"], b""), "")
+            return
+        languages = media._run_reader(["tesseract", "--list-langs"], b"")
+        for lang in ("eng", "rus", "uzb"):
+            self.assertIn(lang, languages)
+        self.assertEqual(media._run_reader(["cat"], b"reader-ok"), "reader-ok")
+
+    async def test_wrong_account_cannot_restore_other_store(self):
+        different = Obj(me_id=221, send_message=AsyncMock())
+        with self.assertRaises(ValueError):
+            agent.Agent(different, self.prefs, True, self.model, self.state, self.memory)
+
+    async def test_real_contact_content_not_used_in_logs(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        buf = StringIO()
+        self.a.model = flash.Flash("dummy")
+        with (
+            patch.object(flash, "request", side_effect=OSError("PRIVATE-DETAIL")),
+            redirect_stdout(buf),
+        ):
+            await self.a.handle(msg(1, "Mening ismim haqida yozib bering"))
+        self.assertNotIn("PRIVATE-DETAIL", buf.getvalue())
+        self.assertNotIn("Mening ismim", buf.getvalue())
+        self.client.send_message.assert_awaited_once()

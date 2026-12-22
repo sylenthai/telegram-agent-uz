@@ -27,15 +27,15 @@ Kalitlar %LOCALAPPDATA%\TelegramAgentUZ\deepseek.bin faylida Windows DPAPI bilan
 
 - Telegramdagi saqlangan ismga qarab “Onajon”, “Dadajon”, “Ustoz” yoki “Ali aka” kabi murojaatlar tanlanadi. Begona profil ismiga ishonilmaydi. Murojaat qoidalarini brain.py ichida o‘zgartirish mumkin.
 - Oddiy rejim salomlashish, rahmat, qo‘ng‘iroq, uchrashuv va narx kabi mavzularga andoza bilan javob beradi. Qisqa davomiy savollar o‘sha kontaktning so‘nggi mavzusiga bog‘lanadi. Mahalliy rejim ovoz va fayllarni tahlil qilmaydi.
-- Oddiy yozishmalarda faollashtirish haqida eslatma chiqmaydi. /help yoki «AIni yoq» faqat so‘ralganda izoh beradi. Shu izohni belgilab «Ha» deb javob berish yoki unga bosh barmoq yuqoriga reaksiyasini qo‘yish AI’ni shu chat uchun yoqadi. Alohida yozilgan «Ha» sozlamani o‘zgartirmaydi. /off yoki «AIni o‘chir» AI’ni o‘chiradi. /stop avtojavoblarni to‘xtatadi. /start oddiy rejimni tiklaydi. [Telegram ma’lumotlardan foydalanish shartlari](https://telegram.org/tos/content-licensing) va [API qoidalari](https://core.telegram.org/api/terms)ni tekshiring. Tegishli foydalanuvchilarning aniq roziligi kerak. Bu o‘zi Telegram istisno berganini anglatmaydi.
+- Oddiy yozishmalarda faollashtirish haqida eslatma chiqmaydi. /help yoki «AIni yoq» faqat so‘ralganda izoh beradi. Shu izohni belgilab «Ha» deb javob berish yoki unga bosh barmoq yuqoriga reaksiyasini qo‘yish AI’ni shu chat uchun yoqadi. Alohida yozilgan «Ha» sozlamani o‘zgartirmaydi. /off yoki «AIni o‘chir» AI’ni o‘chiradi. /stop avtojavoblarni to‘xtatadi. /start to‘xtagan chatni oddiy rejimda davom ettiradi. Faol chatga /start yuborish uning xotirasini o‘chirmaydi. [Telegram ma’lumotlardan foydalanish shartlari](https://telegram.org/tos/content-licensing) va [API qoidalari](https://core.telegram.org/api/terms)ni tekshiring. Tegishli foydalanuvchilarning aniq roziligi kerak. Bu o‘zi Telegram istisno berganini anglatmaydi.
 - Eski Telegram tarixi yuklanmaydi. Windows rejimida suhbat tarixi vaqtinchalik. Railway xotirasi quyida tushuntirilgan. Maxfiy ma’lumot filtrlari barcha holatlarni ushlay olmaydi. AI ham xato qilishi mumkin.
-- Shaxsiy akkauntdagi Luna ayrim hazil, minnatdorchilik va xushxabarlarga matn o‘rniga Telegram reaksiyasini qo‘yishi mumkin. Bir chatda ikki reaksiya orasida kamida 90 soniya bor. Savol, jiddiy mavzu va oddiy salomlashuvga reaksiya qo‘yilmaydi.
-- Guruh, kanal, bot va Telegramning 777000 xizmat chatiga javob berilmaydi. 90 soniyadan eski xabarlar tashlab ketiladi. Ketma-ket kelgan 4 tagacha oddiy matn bitta javob uchun birlashtiriladi. Ism bilan murojaat har 30 daqiqada ko‘pi bilan bir marta ishlatiladi. Siz javob bergan xabarga tayyorlanayotgan javob bekor qilinadi. Navbatdagi shaxsiy xabarga kontaktda bor-yo‘qligidan qat’i nazar darhol ishlov beriladi. Limit daqiqada bitta chatga 15 ta, jami 60 ta javob. AI band yoki javobsiz bo‘lsa oddiy rejim ishlaydi.
+- Shaxsiy akkauntdagi agent ayrim hazil, minnatdorchilik va xushxabarlarga matn o‘rniga Telegram reaksiyasini qo‘yishi mumkin. Bir chatda ikki reaksiya orasida kamida 90 soniya bor. Savol, jiddiy mavzu va oddiy salomlashuvga reaksiya qo‘yilmaydi.
+- Guruh, kanal, bot va Telegramning 777000 xizmat chatiga javob berilmaydi. 90 soniyadan eski xabarlar tashlab ketiladi. DeepSeek so‘rovi boshlanishidan oldin 140 millisoniya ichida ketma-ket kelgan 4 tagacha oddiy matn bitta javob uchun birlashtiriladi. Agent qayta ulanganida yaqinda javob berilgan xabarlarni takroran qayta ishlamaslik uchun chat va oxirgi xabar raqamidan foydalanadi. Ism bilan murojaat har 30 daqiqada ko‘pi bilan bir marta ishlatiladi. Siz javob bergan xabarga tayyorlanayotgan javob bekor qilinadi. Navbatdagi shaxsiy xabarga kontaktda bor-yo‘qligidan qat’i nazar darhol ishlov beriladi. Limit daqiqada bitta chatga 15 ta, jami 60 ta javob. AI band yoki javobsiz bo‘lsa oddiy rejim ishlaydi.
 - API kalitlari, sessiya va chat sozlamalari %LOCALAPPDATA%\TelegramAgentUZ papkasida Windows DPAPI bilan shifrlanadi. Shu Windows foydalanuvchisi nomidan ishlaydigan dasturlar ularni o‘qishi mumkin. Papkani ulashmang. Telegram kodi va 2FA paroli saqlanmaydi. Git uchun faqat belgilangan fayllar ochiq. GitHub agentni ishlatmaydi.
 
 ## Tekshiruv
 
-PowerShell ichida `.\.venv\Scripts\python.exe -m unittest -v` buyrug‘ini bajaring. Testlar haqiqiy Telegramga xabar yubormaydi.
+PowerShell ichida `.\.venv\Scripts\python.exe -m unittest -v` buyrug‘ini bajaring. Testlar haqiqiy Telegramga xabar yubormaydi. Docker ham har safar yangi versiyani tayyorlashda test_reliability.py tekshiruvlarini Linux ichida bajaradi. Sinovlardan biri o‘tmasa, yangi versiya ishga tushmaydi.
 
 ## Windows fon rejimi
 
@@ -55,11 +55,15 @@ Windows hisobingizga kirganingizda TelegramAgentUZ-Luna vazifasi boshlanadi. Uzi
 
 To‘liq rejimda yangi JPEG, PNG, matnli PDF, UTF-8 TXT va CSV izohsiz ham tahlil qilinadi. Avvalgi, faqat so‘ralganda tahlil qilishga ruxsat berilgan chatlarda izoh bilan savol bering yoki fayldan keyin 5 daqiqa ichida «Tahlil qil» deb yozing. Bir martalik, himoyalangan va yo‘naltirilgan fayllar olinmaydi. Agent eski fayllarni Telegramdan yig‘maydi.
 
+Rasmlar hajmi va formati tekshiriladi. Ko‘pi bilan 16 million pikselli bir kadrli JPEG yoki PNG fayli qabul qilinadi. Tashqi tahlil uchun EXIF va joylashuv ma’lumotlarisiz, uzun tomoni ko‘pi bilan 2500 piksel bo‘lgan nusxa tayyorlanadi. Railway’da Tesseract aniqlagan matnda maxfiy ma’lumot topilsa, fayl AI xizmatiga yuborilmaydi. Rasmdagi barcha sirlar aniqlanishiga kafolat yo‘q.
+
 Limit faylga 4 MiB, TXT va CSV uchun 32 000 bayt. Soatiga bir chat uchun 5, jami 20 ta tahlil urinishi. Serverda PDF matni dastlabki 15 sahifadan ajratiladi. Model ishlamasa rasmdagi matn uchun Tesseract ishlatiladi. Natija doim ham aniq emas. Fayl diskka yoki xotiraga yozilmaydi. Maxfiy hujjatlarni yubormang.
 
 ## Agentning ismi va xotirasi
 
 Railway muhitidagi AGENT_OWNER yordamchi kimga tegishli ekanini belgilaydi. Ushbu ism suhbatdoshlarga ko‘rinadi. Model va xizmat nomlarini javoblardan cheklash uchun so‘rovga ham, chiquvchi matnga ham filtr qo‘llanadi. Ochiq manba kodida texnik tafsilotlar mavjud.
+
+Railway’da xotira yoqilganda chat sozlamalari ham akkaunt bo‘yicha ajratilib shifrlanadi. Eski sozlamalar o‘tkazilganda yangi nusxa qayta o‘qib tekshiriladi. Kalit topilmasa, agent shifrlangan sozlamalarni bo‘sh sozlama bilan almashtirmaydi. Diskni boshqa akkauntga ulashdan oldin dastlabki ko‘chirishni asl akkauntda yakunlang.
 
 AGENT_MEMORY_KEY uchun alohida 32 baytli tasodifiy kalitni 64 ta o‘n oltilik belgi ko‘rinishida Railway Variables orqali kiriting. Kalitni repozitoriyga joylamang. Uni almashtirish eski yozuvlarni o‘qib bo‘lmaydigan qiladi.
 

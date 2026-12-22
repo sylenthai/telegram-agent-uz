@@ -11,7 +11,7 @@ if errorlevel 1 (
   uv venv .venv --python 3.12 || goto fail
 )
 :deps
-".venv\Scripts\python.exe" -c "import telethon,win32crypt,win32event,win32api" 2>nul && goto run
+".venv\Scripts\python.exe" -c "import telethon,win32crypt,win32event,win32api,PIL,cryptography" 2>nul && goto run
 where uv >nul 2>&1
 if errorlevel 1 (
   ".venv\Scripts\python.exe" -m pip install -r requirements.txt || goto fail

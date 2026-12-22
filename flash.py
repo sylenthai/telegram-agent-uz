@@ -21,7 +21,9 @@ NOTICE = (
 
 
 class ServiceError(Exception):
-    pass
+    def __init__(self, message, retry_after=0):
+        super().__init__(message)
+        self.retry_after = retry_after
 
 
 def request(host, path, data=None, key=None):
@@ -37,8 +39,13 @@ def request(host, path, data=None, key=None):
         )
         r = conn.getresponse()
         if r.status != 200:
-            raise ServiceError(f"{host} HTTP {r.status}")
-        return json.loads(r.read())
+            retry = (r.getheader("Retry-After") or "").strip()
+            seconds = int(retry) if re.fullmatch(r"[0-9]{1,6}", retry) else 0
+            raise ServiceError(f"{host} HTTP {r.status}", seconds)
+        body = r.read(2 * 1024 * 1024 + 1)
+        if len(body) > 2 * 1024 * 1024:
+            raise ServiceError("Response exceeds size limit")
+        return json.loads(body)
     finally:
         conn.close()
 
@@ -113,20 +120,20 @@ class Flash:
             bucket.append(now)
             return True
 
-    def __call__(self, text, history, tone, attachment=None, *, backup=False):
+    def __call__(self, text, history, tone, attachment=None, *, backup=False, cancelled=None):
         if SECRET.search(text) or media.PRIVATE.search(text):
             return ""
         now = time.monotonic()
         for other in (False, True):
+            if cancelled and cancelled.is_set():
+                return ""
             if other and (not backup or not self.backup_key or now < self.backup_retry):
                 continue
             if not other and (not self.key or now < self.retry_at):
                 continue
-            if not self.acquire(other):
-                continue
             try:
                 data = payload(text, history, tone, attachment, other)
-                if not data:
+                if not data or (cancelled and cancelled.is_set()) or not self.acquire(other):
                     continue
                 if other:
                     out = request("api.groq.com", "/openai/v1/chat/completions", data, self.backup_key)
@@ -144,7 +151,7 @@ class Flash:
                 status = re.search(r"HTTP (\d{3})", str(exc))
                 status = status.group(1) if status else "unknown"
                 print(("Backup" if other else "Flash") + " HTTP " + status)
-                wait = (
+                wait = exc.retry_after or (
                     60
                     if status in ("401", "402", "403", "429") or "insufficient_quota" in str(exc)
                     else 15
@@ -212,6 +219,7 @@ class Bot:
             or sender.get("is_bot")
             or sender["id"] != chat["id"]
             or m.get("via_bot")
+            or m.get("has_protected_content")
         ):
             return None
 
@@ -236,11 +244,13 @@ class Bot:
             get_sender=user,
             get_input_chat=peer,
             reply_to_msg_id=m.get("reply_to_message", {}).get("message_id"),
-            raw_text=m.get("text", ""),
+            raw_text=m.get("text", m.get("caption", "")),
             out=False,
             via_bot_id=None,
             fwd_from=m.get("forward_origin"),
-            media=False,
+            media=any(m.get(k) for k in ("photo", "document", "voice", "video", "sticker", "audio")),
+            sticker=m.get("sticker"),
+            video=m.get("video"),
             photo=m.get("photo"),
             document=m.get("document"),
             voice=m.get("voice"),
@@ -249,7 +259,7 @@ class Bot:
     async def run(self, agent):
         offset = 0
         tasks = set()
-        print("Bot faol. GPT-5.6 Luna. To‘xtatish: Ctrl+C")
+        print("Bot faol. To‘xtatish uchun Ctrl+C bosing.")
         while True:
             try:
                 updates = await asyncio.to_thread(
@@ -265,7 +275,9 @@ class Bot:
                         tasks.add(task)
                         task.add_done_callback(tasks.discard)
                         await asyncio.sleep(0)
-            except ServiceError:
-                raise
+            except ServiceError as exc:
+                if not re.search(r"HTTP (?:429|5\d\d)$", str(exc)):
+                    raise
+                await asyncio.sleep(exc.retry_after or 5)
             except (OSError, http.client.HTTPException):
                 await asyncio.sleep(5)

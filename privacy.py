@@ -5,6 +5,7 @@ import os
 import re
 import sqlite3
 from contextlib import contextmanager
+from cryptography.exceptions import InvalidTag
 import time
 import unicodedata
 
@@ -101,24 +102,49 @@ class Memory:
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
         self.cipher = AESGCM(key)
+        self.account = int(account)
         self.folder = root / ("context-" + str(int(account)))
         self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with self._db() as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS delivery (uid INTEGER PRIMARY KEY, mid INTEGER NOT NULL, stamp INTEGER NOT NULL)"
+            )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS history (uid INTEGER, stamp INTEGER, id INTEGER, reply INTEGER, sealed BLOB NOT NULL, PRIMARY KEY(uid, id))"
+            )
+            db.execute("CREATE INDEX IF NOT EXISTS history_time ON history(uid, stamp)")
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS transcript (uid INTEGER, stamp INTEGER, id INTEGER, reply INTEGER, sealed BLOB NOT NULL, PRIMARY KEY(uid,id))"
+            )
 
     @contextmanager
     def _db(self):
-        db = sqlite3.connect(self.folder / "history.sqlite3")
+        db = sqlite3.connect(self.folder / "history.sqlite3", timeout=1.5)
         try:
             with db:
-                db.execute(
-                    "CREATE TABLE IF NOT EXISTS history (uid INTEGER, stamp INTEGER, id INTEGER, reply INTEGER, sealed BLOB NOT NULL, PRIMARY KEY(uid, id))"
-                )
-                db.execute("CREATE INDEX IF NOT EXISTS history_time ON history(uid, stamp)")
-                db.execute(
-                    "CREATE TABLE IF NOT EXISTS transcript (uid INTEGER, stamp INTEGER, id INTEGER, reply INTEGER, sealed BLOB NOT NULL, PRIMARY KEY(uid,id))"
-                )
                 yield db
         finally:
             db.close()
+
+    def recent_deliveries(self):
+        with self._db() as db:
+            db.execute("DELETE FROM delivery WHERE stamp<?", (int(time.time()) - 180,))
+            return dict(db.execute("SELECT uid,mid FROM delivery"))
+
+    def delivered(self, uid, mid):
+        with self._db() as db:
+            db.execute(
+                "INSERT INTO delivery VALUES(?,?,?) ON CONFLICT(uid) DO UPDATE SET mid=excluded.mid,stamp=excluded.stamp WHERE excluded.mid>delivery.mid",
+                (uid, mid, int(time.time())),
+            )
+
+    def save_preferences(self, prefs):
+        self._seal(self.folder / "preferences.bin.aead", prefs)
+
+    def preferences(self):
+        path = self.folder / "preferences.bin.aead"
+        return self._open(path) if path.exists() else None
 
     def _aad(self, uid, stamp, mid, reply):
         return f"{self.folder.name}/{uid}/{stamp}/{mid}/{reply}".encode()
@@ -157,8 +183,17 @@ class Memory:
                 aad = self._aad(uid, stamp, mid, reply)
                 if permanent:
                     aad += b"/transcript"
-                raw = self.cipher.decrypt(sealed[:12], sealed[12:], aad)
-                yield mid, reply, *json.loads(raw)
+                try:
+                    raw = self.cipher.decrypt(sealed[:12], sealed[12:], aad)
+                    pair = json.loads(raw)
+                except (InvalidTag, ValueError, TypeError):
+                    continue
+                if (
+                    isinstance(pair, list)
+                    and len(pair) == 2
+                    and all(isinstance(part, str) for part in pair)
+                ):
+                    yield mid, reply, *pair
 
     def owner_settings(self):
         path = self.folder / "owner.settings"
@@ -213,8 +248,12 @@ class Memory:
         aad = (self.folder.name + "/" + path.name).encode()
         blob = nonce + self.cipher.encrypt(nonce, raw, aad)
         tmp = path.with_name(path.name + ".tmp")
-        tmp.write_bytes(blob)
-        tmp.chmod(0o600)
+        with tmp.open("wb") as out:
+            tmp.chmod(0o600)
+            out.write(blob)
+            out.flush()
+            if path.name.endswith(".aead"):
+                os.fsync(out.fileno())
         tmp.replace(path)
 
     def read(self, uid):
@@ -238,6 +277,7 @@ class Memory:
     def expire(self):
         if (self.folder / "history.sqlite3").exists():
             with self._db() as db:
+                db.execute("DELETE FROM delivery WHERE stamp<?", (int(time.time()) - 180,))
                 db.execute("DELETE FROM history WHERE stamp<=?", (int(time.time()) - 30 * 86400,))
         for path in self.folder.glob("*.topic"):
             if path.stat().st_mtime < time.time() - 1200:

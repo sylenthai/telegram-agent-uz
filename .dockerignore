@@ -8,3 +8,5 @@
 !media.py
 !privacy.py
 !dialogue.py
+!test_reliability.py
+!test_agent.py

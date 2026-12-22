@@ -1,9 +1,12 @@
-"""Only accept small, explicitly requested inputs. Never open links or execute files."""
+"""Handle permitted attachments without following links or executing their contents."""
 
 import asyncio
 import base64
+import io
+import os
 import re
 from pathlib import PurePath
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 MAX = 4 * 1024 * 1024
 TYPES = {
@@ -51,6 +54,44 @@ def descriptor(event):
     return ext
 
 
+def image_bytes(ext, raw):
+    # Decode one bounded frame and send only pixels, never EXIF, GPS or free-text metadata.
+    fmt = "PNG" if ext == ".png" else "JPEG"
+    try:
+        with Image.open(io.BytesIO(raw), formats=[fmt]) as src:
+            w, h = src.size
+            if not 0 < w * h <= 16000000 or max(w, h) > 10000 or getattr(src, "n_frames", 1) != 1:
+                raise ValueError("Image size or animation")
+            if fmt == "JPEG":
+                src.draft("RGB", (1800, 1800))
+            src.thumbnail((2500, 2500))
+            clean = ImageOps.exif_transpose(src)
+            if clean.mode in ("RGBA", "LA") or "transparency" in clean.info:
+                rgba = clean.convert("RGBA")
+                clean = Image.new("RGB", rgba.size, "white")
+                clean.paste(rgba, mask=rgba.getchannel("A"))
+            elif clean.mode != "RGB":
+                clean = clean.convert("RGB")
+            clean.info.clear()
+            output = io.BytesIO()
+            clean.save(output, format=fmt, quality=90)
+            if output.tell() > MAX:
+                output = io.BytesIO()
+                clean.save(output, format="JPEG", quality=83)
+                fmt = "JPEG"
+            if output.tell() > MAX:
+                raise ValueError("Image size")
+            return fmt.lower(), output.getvalue()
+    except (
+        OSError,
+        UnidentifiedImageError,
+        Image.DecompressionBombError,
+        SyntaxError,
+        OverflowError,
+    ) as exc:
+        raise ValueError("Invalid image") from exc
+
+
 def payload(ext, data):
     if not data or len(data) > MAX or ext not in TYPES:
         raise ValueError()
@@ -71,18 +112,33 @@ def payload(ext, data):
             or len(re.findall(rb"/Type\s*/Page\b", data)) > 15
         ):
             raise ValueError()
-    elif ext == ".png":
-        if not data.startswith(b"\x89PNG\r\n\x1a\n") or data[12:16] != b"IHDR":
-            raise ValueError()
-    elif not data.startswith(b"\xff\xd8\xff") or not data.endswith(b"\xff\xd9"):
-        raise ValueError()
-    uri = "data:" + TYPES[ext] + ";base64," + base64.b64encode(data).decode("ascii")
-    if ext == ".pdf":
+        uri = "data:application/pdf;base64," + base64.b64encode(data).decode("ascii")
         return dict(type="input_file", filename="document.pdf", file_data=uri)
+    fmt, pixels = image_bytes(ext, data)
+    uri = "data:image/" + fmt + ";base64," + base64.b64encode(pixels).decode("ascii")
     return dict(type="input_image", image_url=uri, detail="auto")
 
 
-async def read(client, event, ext):
+def prepare(ext, raw):
+    # OCR is a best-effort extra filter. No original attachments or extracted text go into chat history.
+    from brain import SECRET, permission_prompt
+
+    data = payload(ext, raw)
+    extracted = extract(data)
+    if extracted and (
+        SECRET.search(extracted) or PRIVATE.search(extracted) or permission_prompt(extracted)
+    ):
+        raise PermissionError("Private content")
+    if data["type"] == "input_file":
+        if not extracted:
+            raise ValueError("No extractable PDF text")
+        return dict(type="input_text", text="Ishonchsiz hujjat matni:\n" + extracted)
+    if data["type"] == "input_image":
+        data["_ocr"] = extracted
+    return data
+
+
+async def download(client, event):
     buf = bytearray()
     async with asyncio.timeout(25):
         async for chunk in client.iter_download(event.media, request_size=128 * 1024):
@@ -91,7 +147,7 @@ async def read(client, event, ext):
             buf.extend(chunk)
     if len(buf) != event.file.size:
         raise ValueError()
-    return payload(ext, bytes(buf))
+    return bytes(buf)
 
 
 def _run_reader(command, raw):
@@ -101,15 +157,19 @@ def _run_reader(command, raw):
     if sys.platform != "linux" or not shutil.which(command[0]) or not shutil.which("prlimit"):
         return ""
     try:
-        result = subprocess.run(
-            ["prlimit", "--as=201326592", "--cpu=5", "--fsize=1048576", "--", *command],
-            input=raw,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            env={"PATH": "/usr/bin:/bin", "OMP_THREAD_LIMIT": "1", "LANG": "C.UTF-8"},
-            timeout=7,
-        )
-        return result.stdout[:32000].decode("utf-8", "ignore").strip() if result.returncode == 0 else ""
+        with os.fdopen(os.memfd_create("attachment-text"), "w+b") as output:
+            result = subprocess.run(
+                ["prlimit", "--as=201326592", "--cpu=5", "--fsize=1048576", "--", *command],
+                input=raw,
+                stdout=output,
+                stderr=subprocess.DEVNULL,
+                env={"PATH": "/usr/bin:/bin", "OMP_THREAD_LIMIT": "1", "LANG": "C.UTF-8"},
+                timeout=7,
+            )
+            output.seek(0)
+            return (
+                output.read(32000).decode("utf-8", "ignore").strip() if result.returncode == 0 else ""
+            )
     except (OSError, subprocess.TimeoutExpired):
         return ""
 
@@ -121,6 +181,8 @@ def extract(data):
         raw = base64.b64decode(data["file_data"].partition(",")[2], validate=True)
         return _run_reader(["pdftotext", "-f", "1", "-l", "15", "-enc", "UTF-8", "-", "-"], raw)
     if data.get("type") == "input_image":
+        if "_ocr" in data:
+            return data["_ocr"]
         raw = base64.b64decode(data["image_url"].partition(",")[2], validate=True)
         return _run_reader(["tesseract", "stdin", "stdout", "-l", "uzb+eng+rus"], raw)
     return ""

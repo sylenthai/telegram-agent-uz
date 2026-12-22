@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import sys
+import threading
 import time
 from collections import defaultdict, deque
 from pathlib import Path
@@ -64,6 +65,11 @@ class Agent:
     def __init__(self, client, prefs, ai_ready, model=None, state=None, memory=None):
         self.memory = memory
         self.state = state or STATE
+        if memory and memory.account != client.me_id:
+            raise ValueError("Wrong account store")
+        if prefs.get("owner_id", client.me_id) != client.me_id:
+            prefs = {}
+        prefs["owner_id"] = client.me_id
         self.model = model or local_ai
         self.notice = flash.NOTICE if model else NOTICE
         self.mode = "flash" if model else "notice"
@@ -87,8 +93,14 @@ class Agent:
         self.jobs = {}
         self.sent = defaultdict(deque)
         self.block_until = 0
-        self.newest = {}
+        self.newest = memory.recent_deliveries() if memory else {}
+        self.lookups = defaultdict(set)
+        self.inflight = set()
+        self.last_cleanup = time.monotonic()
+        self.activity = dict.fromkeys(self.newest, self.last_cleanup)
         self.busy = asyncio.Semaphore(3)
+        self.parsers = asyncio.Semaphore(1)
+        self.searches = asyncio.Semaphore(2)
         self.pending = {}
         self.pending_ids = {}
         self.greeted = {}
@@ -124,6 +136,19 @@ class Agent:
         self.file_calls = deque()
         self.cloud = isinstance(model, flash.Flash) and hasattr(client, "iter_download")
 
+    def save_prefs(self):
+        if self.memory and sys.platform != "win32":
+            self.memory.save_preferences(self.prefs)
+        else:
+            save(self.state, self.prefs)
+
+    def mark_delivered(self, uid, mid):
+        if self.memory:
+            try:
+                self.memory.delivered(uid, mid)
+            except Exception:
+                print("Delivery marker unavailable")
+
     async def send(self, uid, peer, text):
         text = outgoing(text)
         self.sending[uid] = text
@@ -139,7 +164,7 @@ class Agent:
         self.prefs.pop(f"offer:{uid}", None)
         extended = self.prefs.pop(f"extended:{uid}", False)
         self.prefs[str(uid)] = self.enabled
-        save(self.state, self.prefs)
+        self.save_prefs()
         self.ai.add(uid)
         if extended and self.memory:
             if extended == "full":
@@ -178,16 +203,46 @@ class Agent:
         self.extended.add(uid)
         self.loaded.add(uid)
         self.prefs.pop(f"no-memory:{uid}", None)
-        save(self.state, self.prefs)
+        self.save_prefs()
         self.history[uid] = deque(
             self.history[uid] if self.memory.path(uid).exists() else [], maxlen=24
         )
         self.persist(uid)
 
-    def model_call(self, uid, *args):
-        if uid in self.full and isinstance(self.model, flash.Flash):
-            return self.model(*args, backup=True)
-        return self.model(*args)
+    async def bounded(self, gate, func, *args, **kwargs):
+        # Cancelling a coroutine does not stop a blocking HTTP/OCR thread.
+        # Release its slot only when the underlying work really finishes.
+        await gate.acquire()
+
+        def finished(task):
+            self.inflight.discard(task)
+            gate.release()
+            if not task.cancelled():
+                task.exception()
+
+        task = asyncio.create_task(asyncio.to_thread(func, *args, **kwargs))
+        self.inflight.add(task)
+        task.add_done_callback(finished)
+        return await asyncio.shield(task)
+
+    async def model_call(self, uid, *args):
+        stop = threading.Event()
+        options = {}
+        if isinstance(self.model, flash.Flash):
+            options = dict(backup=uid in self.full, cancelled=stop)
+        try:
+            return await self.bounded(self.busy, self.model, *args, **options)
+        finally:
+            stop.set()
+
+    async def close(self):
+        pending = list(self.jobs.values())
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        if self.inflight:
+            await asyncio.wait(list(self.inflight), timeout=2)
 
     def transcript_safe(self, event, text):
         return (
@@ -246,7 +301,9 @@ class Agent:
         self.file_calls.append((now, uid))
         async with self.files:
             try:
-                payload = await media.read(self.client, event, ext)
+                raw = await media.download(self.client, event)
+                payload = await self.bounded(self.parsers, media.prepare, ext, raw)
+                del raw
                 if uid not in self.ai or self.newest.get(uid) != current_id:
                     return ""
                 if uid in self.full and not media.ASK.search(text):
@@ -254,13 +311,23 @@ class Agent:
                         "Yuborilgan materialni qisqacha tushuntiring. Matn bo‘lsa asosiy mazmunini ayting. "
                         + text
                     )
-                answer = await asyncio.to_thread(self.model_call, uid, text, [], tone_for(""), payload)
+                try:
+                    async with asyncio.timeout(17):
+                        answer = await self.model_call(uid, text, [], tone_for(""), payload)
+                except TimeoutError:
+                    answer = ""
                 if not answer:
                     answer = await asyncio.to_thread(media.local_summary, payload, text)
                 return (
                     answer
                     or "Faylni ishonchli tahlil qila olmadim. Kerakli qismini matn qilib yubora olasizmi?"
                 )
+            except PermissionError:
+                return "Faylda maxfiy ma’lumot bo‘lishi mumkin. Uni berkitib qayta yuboring."
+            except errors.FloodWaitError:
+                raise
+            except errors.RPCError:
+                return "Faylni Telegramdan ololmadim. Qayta yubora olasizmi?"
             except (ValueError, TimeoutError, OSError):
                 return (
                     "Fayl hajmi, formati yoki mazmuni sababli tahlilni bajara olmadim. " + media.FORMATS
@@ -295,8 +362,9 @@ class Agent:
         if uid in self.loaded:
             if uid in self.persistent and not self.memory.path(uid).exists():
                 if uid in self.archived:
-                    self.chats.pop(uid, None)
-                    self.history[uid] = deque(maxlen=24)
+                    # The archive is independent of the optional alias metadata.
+                    if uid not in self.full:
+                        self.chats[uid].alias = ""
                     self.persist(uid)
                 else:
                     self.clear_memory(uid)
@@ -432,7 +500,7 @@ class Agent:
             signal |= 4
         key = f"tone:{uid}"
         self.prefs[key] = (self.prefs.get(key, []) + [[int(time.time()), signal]])[-12:]
-        save(self.state, self.prefs)
+        self.save_prefs()
 
     def style(self, contact, text, uid=None):
         tone = tone_for(contact)
@@ -472,24 +540,22 @@ class Agent:
         answer = ""
         try:
             async with asyncio.timeout(17):
-                async with self.busy:
-                    answer = await asyncio.to_thread(self.model_call, uid, text, history, tone)
-                    if (
-                        answer
-                        and repeated(answer, previous)
-                        and not calculate(text)
-                        and not re.search(r"takrorla|qaytar|aynan|repeat|повтори", text, re.I)
-                    ):
-                        alternate = await asyncio.to_thread(
-                            self.model_call,
-                            uid,
-                            text,
-                            history,
-                            tone
-                            + " Oldingi javobga juda o‘xshab qoldi. So‘nggi xabarga bevosita javob bering. Faktni o‘zgartirmasdan boshqacha tushuntiring. Keraksiz kirishsiz yozing.",
-                        )
-                        if alternate and not repeated(alternate, previous):
-                            answer = alternate
+                answer = await self.model_call(uid, text, history, tone)
+                if (
+                    answer
+                    and repeated(answer, previous)
+                    and not calculate(text)
+                    and not re.search(r"takrorla|qaytar|aynan|repeat|повтори", text, re.I)
+                ):
+                    alternate = await self.model_call(
+                        uid,
+                        text,
+                        history,
+                        tone
+                        + " Oldingi javobga juda o‘xshab qoldi. So‘nggi xabarga bevosita javob bering. Faktni o‘zgartirmasdan boshqacha tushuntiring. Keraksiz kirishsiz yozing.",
+                    )
+                    if alternate and not repeated(alternate, previous):
+                        answer = alternate
         except (TimeoutError, OSError):
             pass
         return answer
@@ -511,35 +577,49 @@ class Agent:
         except (errors.RPCError, TimeoutError, OSError, ValueError, TypeError):
             return False
 
+    def prune_idle(self):
+        now = time.monotonic()
+        if now - self.last_cleanup < 300:
+            return
+        self.last_cleanup = now
+        for uid, seen in list(self.activity.items()):
+            if now - seen < 1800 or uid in self.jobs or uid in self.lookups:
+                continue
+            for cache in (
+                self.activity,
+                self.chats,
+                self.greeted,
+                self.newest,
+                self.pending,
+                self.pending_ids,
+                self.history,
+                self.sent,
+                self.peers,
+            ):
+                cache.pop(uid, None)
+            for seen_set in (self.loaded, self.topic_loaded, self.extended, self.persistent):
+                seen_set.discard(uid)
+
     async def handle(self, event):
         uid = event.chat_id
-        if event.is_private and uid == self.client.me_id:
-            self.owner_command(event)
-            return
         if not event.is_private or not uid or uid == 777000:
+            return
+        if uid == self.client.me_id:
+            self.owner_command(event)
             return
         if event.out and ((uid, event.id) in self.own or self.sending.get(uid) == event.raw_text):
             return
         if event.id <= self.newest.get(uid, 0):
             return
-        self.newest[uid] = event.id
-        if uid in self.jobs:
-            self.jobs.pop(uid).cancel()
-        if event.out:
-            self.learn_style(uid, event)
-            self.record_line(event, event.raw_text.strip())
-            if uid not in self.persistent:
-                self.history.pop(uid, None)
-            self.clear_recent(uid)
-            self.pending.pop(uid, None)
-            return
-        if (
+        self.prune_idle()
+        text = (event.raw_text or "").strip()
+        if not event.out and (
             event.via_bot_id
             or getattr(event.media, "ttl_seconds", None)
             or getattr(event, "noforwards", False)
+            or getattr(event, "sender_id", uid) != uid
         ):
             return
-        text = event.raw_text.strip()
         if (
             not text
             and not event.media
@@ -548,17 +628,65 @@ class Agent:
             return
         cmd = text.casefold() if not event.fwd_from and not event.media else ""
         key = str(uid)
-        phrase = cmd.strip().rstrip(".! ").replace("‘", "'").replace("’", "'").replace("ʻ", "'")
+        phrase = cmd.rstrip(".! ").translate(str.maketrans("‘’ʻʼ", "'" * 4))
         if re.fullmatch(r"(?:ai|sun'iy intellekt) ?(?:ni )?o'chir(?:ing)?|ai ?ga rozi emasman", phrase):
             cmd = "/off"
-        if phrase in ("uzoq xotirani yoq", "/tarix", "/avto"):
-            cmd = "/tarix"
-        if phrase in ("aini yoq", "ai ni yoq", "ai yordam", "ai sozlamalari"):
-            cmd = "/help"
         if phrase in ("avtojavobni to'xtat", "avtojavoblarni to'xtat"):
             cmd = "/stop"
         if phrase in ("xotirani tozala", "xotirani o'chir", "xotirani unut", "/forget"):
             cmd = "/forget"
+        stale = time.time() - event.date.timestamp() > 90
+        if stale and (event.out or cmd not in ("/off", "/forget", "/stop")):
+            return
+        if event.out:
+            for lookup in self.lookups.pop(uid, set()):
+                lookup.cancel()
+        else:
+            # Refuse unexpected senders before changing preferences, archiving or cancelling work.
+            lookup = asyncio.current_task()
+            self.lookups[uid].add(lookup)
+            try:
+                async with asyncio.timeout(6):
+                    user = await event.get_sender()
+            except asyncio.CancelledError:
+                if lookup in self.lookups.get(uid, ()):
+                    raise
+                return
+            except (OSError, TimeoutError, ValueError, errors.RPCError):
+                return
+            finally:
+                active = self.lookups.get(uid)
+                if active is not None:
+                    active.discard(lookup)
+                    if not active:
+                        self.lookups.pop(uid, None)
+            if (
+                not user
+                or user.bot
+                or user.deleted
+                or user.is_self
+                or user.id != uid
+                or event.id <= self.newest.get(uid, 0)
+            ):
+                return
+        self.newest[uid] = event.id
+        self.activity[uid] = time.monotonic()
+        if uid in self.jobs:
+            self.jobs.pop(uid).cancel()
+        if event.out:
+            self.learn_style(uid, event)
+            self.record_line(event, text)
+            if uid not in self.persistent:
+                self.history.pop(uid, None)
+            self.clear_recent(uid)
+            self.pending.pop(uid, None)
+            self.pending_ids.pop(uid, None)
+            return
+        if phrase in ("uzoq xotirani yoq", "/tarix", "/avto"):
+            cmd = "/tarix"
+        if phrase in ("aini yoq", "ai ni yoq", "ai yordam", "ai sozlamalari"):
+            cmd = "/help"
+        if cmd == "/forget":
             self.clear_memory(uid)
             self.prefs[f"no-memory:{uid}"] = True
             self.prefs.pop(f"extended:{uid}", None)
@@ -567,25 +695,22 @@ class Agent:
             self.prefs.pop(f"offer:{uid}", None)
             if self.prefs.get(key) == self.offered:
                 self.prefs.pop(key)
-            save(self.state, self.prefs)
+            self.save_prefs()
         elif phrase in ("xotirani yoq", "/memory"):
             cmd = "/memory"
-        stale = time.time() - event.date.timestamp() > 90
-        if stale and cmd not in ("/stop", "/off"):
-            return
-        if cmd in ("/stop", "/off", "/start"):
+        if cmd in ("/stop", "/off"):
             self.forget(uid)
             if cmd == "/stop":
                 self.prefs[key] = "stop"
-                save(self.state, self.prefs)
-                return
-            if cmd == "/off" and self.prefs.get(key) != "stop":
+            elif self.prefs.get(key) != "stop":
                 self.prefs[key] = "disabled"
-                save(self.state, self.prefs)
-            if cmd == "/start":
-                self.prefs.pop(key, None)
-                save(self.state, self.prefs)
+            self.save_prefs()
+        elif cmd == "/start" and self.prefs.get(key) in ("disabled", "stop"):
+            self.prefs.pop(key, None)
+            self.save_prefs()
         if stale or self.prefs.get(key) == "stop":
+            return
+        if self.limited(uid) and cmd not in ("/forget", "/off"):
             return
         quoted = getattr(event, "reply_to_msg_id", None)
         addressed = bool(quoted and quoted == self.offers.get(uid))
@@ -594,12 +719,12 @@ class Agent:
             self.prefs.pop(f"extended:{uid}", None)
             self.prefs.pop(f"offer:{uid}", None)
             self.offers.pop(uid, None)
-            save(self.state, self.prefs)
+            self.save_prefs()
             cmd = "/keep"
         elif addressed and phrase in ("yo'q", "yoq", "нет", "no"):
             self.forget(uid)
             self.prefs[key] = "disabled"
-            save(self.state, self.prefs)
+            self.save_prefs()
             cmd = "/off"
         if direct or phrase in (
             "aiga roziman",
@@ -637,7 +762,23 @@ class Agent:
             text = "\n".join(batch)
         else:
             self.pending.pop(uid, None)
-        job = asyncio.create_task(self.reply(event, uid, text, cmd))
+        if (
+            uid in self.ai
+            and self.cloud
+            and not self.prefs.get(f"no-memory:{uid}")
+            and (getattr(event, "photo", None) or getattr(event, "document", None))
+            and not any(getattr(event, k, None) for k in ("sticker", "voice", "video"))
+            and not SECRET.search(text)
+            and not media.PRIVATE.search(text)
+        ):
+            self.restore(uid)
+            chat = self.chats[uid].fresh(keep_alias=uid in self.extended)
+            chat.last_file = None
+            if media.descriptor(event):
+                chat.last_file = event
+                chat.advance("file")
+                asyncio.get_running_loop().call_later(300, self.expire_file, uid, event.id)
+        job = asyncio.create_task(self.reply(event, uid, text, cmd, user))
         self.jobs[uid] = job
         try:
             await job
@@ -694,9 +835,8 @@ class Agent:
                 return True
         return now < self.block_until
 
-    async def reply(self, event, uid, text, cmd):
-        user = await event.get_sender()
-        if not user or user.bot or user.deleted or user.is_self or user.id != uid or self.limited(uid):
+    async def reply(self, event, uid, text, cmd, user):
+        if self.limited(uid):
             return
         self.restore(uid)
         chat = self.chats[uid].fresh(keep_alias=uid in self.extended)
@@ -804,6 +944,7 @@ class Agent:
                 last = chat.last_file
                 if (
                     last.chat_id == uid
+                    and -15 <= time.time() - last.date.timestamp() < 300
                     and not last.fwd_from
                     and (
                         not getattr(source, "reply_to_msg_id", None)
@@ -813,13 +954,9 @@ class Agent:
                     source = last
                     attachment = True
             if attachment and self.cloud:
-                if source == event:
-                    chat.last_file = None
                 if not media.descriptor(source):
                     answer = media.FORMATS
                 else:
-                    chat.last_file = source
-                    asyncio.get_running_loop().call_later(300, self.expire_file, uid, source.id)
                     topic = "file"
                     if uid in self.full and state == self.enabled:
                         answer = await self.analyze(source, text, uid, event.id)
@@ -862,11 +999,19 @@ class Agent:
                         and not calculate(text)
                     ):
                         text = "Tarjima so‘rovi:\n" + text
-                    if ai_on and plain:
+                    if ai_on and plain and (exact := calculate(text)):
+                        answer = exact
+                        topic = "answer"
+                        remember = True
+                    elif ai_on and plain:
+                        # One small batching window prevents multiple billable calls during a burst.
+                        if isinstance(self.model, flash.Flash):
+                            await asyncio.sleep(0.14)
                         quoted = getattr(event, "reply_to_msg_id", None)
                         if uid in self.archived:
                             try:
-                                history = await asyncio.to_thread(
+                                history = await self.bounded(
+                                    self.searches,
                                     select_history,
                                     self.memory.entries(
                                         uid,
@@ -905,9 +1050,6 @@ class Agent:
                         }:
                             tone += " Avvalgi suhbat mavzusi: " + chat.topic + "."
                         answer = await self.respond(uid, text, history, tone, chat)
-                        if answer and (exact := calculate(text)):
-                            # Use an exact result for supported arithmetic even if the model made a mistake.
-                            answer = exact
                         remember = (
                             bool(answer) and not restricted(answer) and not media.PRIVATE.search(answer)
                         )
@@ -969,9 +1111,10 @@ class Agent:
             result = await self.send(uid, peer, answer)
         else:
             return
+        self.mark_delivered(uid, event.id)
         if self.newest.get(uid) != event.id:
             return
-        if self.prefs.get(f"no-memory:{uid}"):
+        if self.prefs.get(f"no-memory:{uid}") or cmd == "/off":
             self.chats.pop(uid, None)
         else:
             chat.advance(topic)
@@ -991,7 +1134,7 @@ class Agent:
                 self.prefs[f"offer:{uid}"] = result.id
             if state not in (self.legacy, self.enabled):
                 self.prefs[key] = self.offered
-            save(self.state, self.prefs)
+            self.save_prefs()
         if (
             self.memory
             and cmd not in ("/off", "/forget")
@@ -1122,6 +1265,9 @@ async def main(background=False, on_ready=None):
             return
         client.me_id = me.id
         prefs = load(STATE) if STATE.exists() else {}
+        if "owner_id" not in prefs:
+            prefs["owner_id"] = me.id
+            save(STATE, prefs)
         ready = bool(model) or available()
         agent = Agent(client, prefs, ready, model)
         client.add_event_handler(agent.handle, events.NewMessage())

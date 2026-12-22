@@ -13,6 +13,27 @@ import flash
 from privacy import Memory
 
 
+def load_preferences(memory, account):
+    legacy = agent.load(agent.STATE) if agent.STATE.exists() else {}
+    if not memory:
+        if legacy.get("encrypted"):
+            raise RuntimeError("Memory key required for encrypted preferences")
+        return legacy if legacy.get("owner_id", account) == account else {}
+    prefs = memory.preferences()
+    if prefs is not None:
+        return prefs
+    if legacy.get("encrypted") and legacy.get("owner_id") == account:
+        raise RuntimeError("Missing preferences")
+    prefs = legacy.copy() if legacy.get("owner_id", account) == account else {}
+    prefs["owner_id"] = account
+    memory.save_preferences(prefs)
+    if memory.preferences() != prefs:
+        raise RuntimeError("Settings migration failed")
+    if legacy.get("owner_id", account) == account:
+        agent.save(agent.STATE, {"owner_id": account, "encrypted": True})
+    return prefs
+
+
 async def serve(config, stop):
     client = TelegramClient(
         StringSession(config["session"]),
@@ -29,12 +50,14 @@ async def serve(config, stop):
         if not me or me.bot:
             raise PermissionError()
         client.me_id = me.id
-        prefs = agent.load(agent.STATE) if agent.STATE.exists() else {}
         memory = None
         if config.get("memory_key"):
             memory = Memory(agent.ROOT, bytes.fromhex(config["memory_key"]), me.id)
             memory.expire()
             print("Encrypted memory ready")
+        prefs = load_preferences(memory, me.id)
+        if memory:
+            print("Encrypted preferences ready")
         handler = agent.Agent(
             client,
             prefs,
@@ -57,6 +80,7 @@ async def serve(config, stop):
                     memory.expire()
         finally:
             waiter.cancel()
+            await handler.close()
     finally:
         await client.disconnect()
 
