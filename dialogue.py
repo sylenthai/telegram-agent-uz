@@ -309,42 +309,53 @@ def keywords(text):
     return {w[:5] for w in normalize(text).split() if w not in skip and (len(w) >= 3 or w.isdecimal())}
 
 
-def select_history(entries, question, quoted=None):
-    """Prioritize replies to a specific message, recent exchanges, and relevant older turns."""
+def select_history(entries, question, quoted=None, *, budget=24000):
+    """Search all eligible messages. Keep related older exchanges even on long threads."""
     keys = keywords(question)
+    recall_start = bool(
+        re.search(r"\b(?:birinchi|dastlab|boshida|avvaliga|ilk)\b", normalize(question))
+    )
     recent = []
     ranked = []
-    direct = None
-    first = None
+    direct = first = None
+    remaining = budget
     for i, (mid, rid, ask, reply) in enumerate(entries):
+        entry = (mid, rid, ask, reply)
         if quoted and quoted in (mid, rid):
-            direct = (mid, ask, reply, rid)
-        if i < 6:
-            recent.append((mid, ask, reply))
-        elif keys:
+            direct = entry
+        if remaining > 0:
+            recent.append(entry)
+            remaining -= len(ask) + len(reply) + 16
+        if keys:
             score = 3 * len(keys & keywords(ask)) + len(keys & keywords(reply))
             if score:
-                heapq.heappush(ranked, (score, mid, ask, reply))
-                if len(ranked) > 6:
+                heapq.heappush(ranked, (score, entry))
+                if len(ranked) > 64:
                     heapq.heappop(ranked)
-        first = (mid, ask, reply)
-    if re.search(r"\b(?:birinchi|dastlab|boshida|avvaliga|ilk)\b", normalize(question)) and first:
-        recent.insert(0, first)
-    if direct:
-        recent.insert(0, direct[:3])
-    recent.extend(entry[1:] for entry in sorted(ranked, reverse=True))
+        first = entry
+    wanted = [direct, first if recall_start else None, *recent[:2]]
+    wanted.extend(e for _, e in sorted(ranked, reverse=True))
+    wanted.extend(recent[2:])
     chosen = {}
-    remaining = 18000
-    for mid, ask, reply in recent:
-        if mid in chosen or len(ask) + len(reply) > remaining:
+    remaining = budget
+    for entry in wanted:
+        if not entry:
             continue
-        chosen[mid] = message_pair(ask, reply)
-        remaining -= len(ask) + len(reply)
-    if direct and direct[0] in chosen:
-        quoted_pair = chosen[direct[0]]
-        index = 1 if quoted == direct[3] else 0
-        quoted_pair[index]["content"] = "[Shu xabarga javob berildi] " + quoted_pair[index]["content"]
-    return [part for mid in sorted(chosen) for part in chosen[mid]]
+        mid, rid, ask, reply = entry
+        if mid in chosen:
+            continue
+        parts = []
+        for role, body, source in (("user", ask, mid), ("assistant", reply, rid or mid)):
+            if not body:
+                continue
+            if quoted and quoted == source:
+                body = "[Shu xabarga javob berildi] " + body
+            parts.append(dict(role=role, content=body))
+        size = sum(len(m["content"]) + 8 for m in parts)
+        if size <= remaining:
+            chosen[mid] = parts
+            remaining -= size
+    return [item for mid in sorted(chosen) for item in chosen[mid]]
 
 
 def reaction_for(text):

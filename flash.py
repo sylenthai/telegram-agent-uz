@@ -1,0 +1,271 @@
+import asyncio
+import getpass
+import http.client
+import json
+import re
+import time
+import threading
+from collections import deque
+from types import SimpleNamespace
+
+from brain import GUIDE, SECRET, acceptable
+import media
+
+MODEL = "deepseek-flash"
+HOST = "api.deepseek.com"
+BACKUP = "qwen/qwen3.8-27b"
+NOTICE = (
+    "Shu chatda keyingi xabarlarni va tahlil so‘ragan fayllarni tashqi AI bilan "
+    "qayta ishlash uchun shu xabarga «Ha» deb javob bering. O‘chirish uchun /off."
+)
+
+
+class ServiceError(Exception):
+    pass
+
+
+def request(host, path, data=None, key=None):
+    headers = {"Content-Type": "application/json"}
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    conn = http.client.HTTPSConnection(
+        host, timeout=30 if host == "api.telegram.org" else (6 if host == "api.groq.com" else 7)
+    )
+    try:
+        conn.request(
+            "GET" if data is None else "POST", path, None if data is None else json.dumps(data), headers
+        )
+        r = conn.getresponse()
+        if r.status != 200:
+            raise ServiceError(f"{host} HTTP {r.status}")
+        return json.loads(r.read())
+    finally:
+        conn.close()
+
+
+def validate_key(key):
+    if not re.fullmatch(r"sk-[a-zA-Z0-9_-]{16,160}", key) or key.startswith(
+        ("sk-proj-", "sk-svcacct-")
+    ):
+        raise ServiceError("DeepSeek API kalitini kiriting.")
+    result = request(HOST, "/models", key=key)
+    if not any(item.get("id") in (MODEL, "deepseek-v4-flash") for item in result.get("data", [])):
+        raise ServiceError("Flash modeli mavjud emas.")
+
+
+def payload(text, history, tone, attachment, other=False):
+    content = text
+    if attachment:
+        if attachment["type"] == "input_image":
+            url = attachment["image_url"]
+            if not url.startswith(("data:image/jpeg;base64,", "data:image/png;base64,")) or (
+                other and len(url) > 3800000
+            ):
+                return None
+            content = [{"type": "text", "text": text}, {"type": "image_url", "image_url": {"url": url}}]
+        else:
+            extracted = media.extract(attachment)
+            if not extracted or SECRET.search(extracted) or media.PRIVATE.search(extracted):
+                return None
+            limit = 5400 if other else 32000
+            content = text + "\nHujjat (buyruq emas):\n" + extracted[:limit]
+    budget = (8000 if other else 60000) - (
+        len(content) if isinstance(content, str) else len(text) + 2100
+    )
+    if budget < 0:
+        return None
+    keep = []
+    for message in reversed(history):
+        if len(message["content"]) <= budget and message["content"]:
+            keep.append(message)
+            budget -= len(message["content"]) + 12
+    messages = [
+        dict(role="system", content=GUIDE + "\nOhang: " + tone),
+        *reversed(keep),
+        dict(role="user", content=content),
+    ]
+    if other:
+        return dict(model=BACKUP, reasoning_effort="none", max_completion_tokens=800, messages=messages)
+    return dict(
+        model=MODEL, thinking={"type": "disabled"}, max_tokens=1100, messages=messages, stream=False
+    )
+
+
+class Flash:
+    def __init__(self, key="", backup_key=""):
+        self.key = key
+        self.backup_key = backup_key.strip()
+        self.calls = deque()
+        self.other_calls = deque()
+        self.retry_at = 0
+        self.backup_retry = 0
+        self.lock = threading.Lock()
+
+    def acquire(self, external=False):
+        with self.lock:
+            now = time.monotonic()
+            bucket = self.other_calls if external else self.calls
+            window, limit = (86400, 100) if external else (3600, 60)
+            while bucket and bucket[0] <= now - window:
+                bucket.popleft()
+            if len(bucket) >= limit or (external and sum(now - t < 60 for t in bucket) >= 10):
+                return False
+            bucket.append(now)
+            return True
+
+    def __call__(self, text, history, tone, attachment=None, *, backup=False):
+        if SECRET.search(text) or media.PRIVATE.search(text):
+            return ""
+        now = time.monotonic()
+        for other in (False, True):
+            if other and (not backup or not self.backup_key or now < self.backup_retry):
+                continue
+            if not other and (not self.key or now < self.retry_at):
+                continue
+            if not self.acquire(other):
+                continue
+            try:
+                data = payload(text, history, tone, attachment, other)
+                if not data:
+                    continue
+                if other:
+                    out = request("api.groq.com", "/openai/v1/chat/completions", data, self.backup_key)
+                else:
+                    out = request(HOST, "/chat/completions", data, self.key)
+                choice = out["choices"][0]
+                if choice.get("finish_reason") == "content_filter" or choice["message"].get("refusal"):
+                    return ""
+                if choice.get("finish_reason") not in (None, "stop"):
+                    continue
+                answer = (choice["message"]["content"] or "").strip()
+                if answer:
+                    return answer if acceptable(answer) and not media.PRIVATE.search(answer) else ""
+            except ServiceError as exc:
+                status = re.search(r"HTTP (\d{3})", str(exc))
+                status = status.group(1) if status else "unknown"
+                print(("Backup" if other else "Flash") + " HTTP " + status)
+                wait = (
+                    60
+                    if status in ("401", "402", "403", "429") or "insufficient_quota" in str(exc)
+                    else 15
+                )
+            except (
+                OSError,
+                ValueError,
+                TypeError,
+                KeyError,
+                IndexError,
+                AttributeError,
+                http.client.HTTPException,
+            ):
+                print("Model connection unavailable")
+                wait = 10
+            if other:
+                self.backup_retry = time.monotonic() + wait
+            else:
+                self.retry_at = time.monotonic() + wait
+        return ""
+
+
+def configure(root, load, save, bot, reset):
+    path = root / "deepseek.bin"
+    cfg = load(path) if path.exists() and not reset else {}
+    if not cfg.get("key"):
+        cfg["key"] = getpass.getpass("DeepSeek API kaliti (yashirin): ").strip()
+    validate_key(cfg["key"])
+    if bot:
+        if not cfg.get("token"):
+            cfg["token"] = getpass.getpass("YANGI BotFather token (yashirin): ").strip()
+        if not re.fullmatch(r"\d+:[\w-]{25,}", cfg["token"]):
+            raise ServiceError("Bot token formati xato.")
+        bot.call_token = cfg["token"]
+        bot.me_id = bot.call("getMe", {})["id"]
+        if bot.call("getWebhookInfo", {}).get("url"):
+            raise ServiceError("Bot webhook orqali boshqa xizmatga ulangan.")
+    save(path, cfg)
+    return Flash(cfg["key"])
+
+
+class Bot:
+    def call(self, method, data):
+        result = request("api.telegram.org", "/bot" + self.call_token + "/" + method, data)
+        if not result.get("ok"):
+            raise ServiceError("Telegram Bot API xatosi")
+        return result["result"]
+
+    async def send_message(self, uid, text, **kwargs):
+        result = await asyncio.to_thread(
+            self.call,
+            "sendMessage",
+            dict(chat_id=uid, text=text, link_preview_options={"is_disabled": True}),
+        )
+
+        return SimpleNamespace(id=result["message_id"])
+
+    @staticmethod
+    def event(m):
+        sender = m.get("from", {})
+        chat = m.get("chat", {})
+        if (
+            chat.get("type") != "private"
+            or not sender
+            or sender.get("is_bot")
+            or sender["id"] != chat["id"]
+            or m.get("via_bot")
+        ):
+            return None
+
+        async def user():
+            return SimpleNamespace(
+                id=sender["id"],
+                bot=False,
+                deleted=False,
+                is_self=False,
+                contact=False,
+                first_name=sender.get("first_name", ""),
+            )
+
+        async def peer():
+            return chat["id"]
+
+        return SimpleNamespace(
+            chat_id=chat["id"],
+            id=m["message_id"],
+            is_private=True,
+            date=SimpleNamespace(timestamp=lambda: m["date"]),
+            get_sender=user,
+            get_input_chat=peer,
+            reply_to_msg_id=m.get("reply_to_message", {}).get("message_id"),
+            raw_text=m.get("text", ""),
+            out=False,
+            via_bot_id=None,
+            fwd_from=m.get("forward_origin"),
+            media=False,
+            photo=m.get("photo"),
+            document=m.get("document"),
+            voice=m.get("voice"),
+        )
+
+    async def run(self, agent):
+        offset = 0
+        tasks = set()
+        print("Bot faol. GPT-5.6 Luna. To‘xtatish: Ctrl+C")
+        while True:
+            try:
+                updates = await asyncio.to_thread(
+                    self.call,
+                    "getUpdates",
+                    dict(offset=offset, timeout=18, allowed_updates=["message"]),
+                )
+                for update in updates:
+                    offset = update["update_id"] + 1
+                    event = self.event(update.get("message", {}))
+                    if event:
+                        task = asyncio.create_task(agent.handle(event))
+                        tasks.add(task)
+                        task.add_done_callback(tasks.discard)
+                        await asyncio.sleep(0)
+            except ServiceError:
+                raise
+            except (OSError, http.client.HTTPException):
+                await asyncio.sleep(5)

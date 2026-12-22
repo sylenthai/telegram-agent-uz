@@ -1,4 +1,5 @@
 """Railway worker. No interactive login, HTTP endpoint or credential logging."""
+
 import asyncio
 import json
 import os
@@ -8,14 +9,18 @@ from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 
 import agent
-import luna
+import flash
 from privacy import Memory
 
 
 async def serve(config, stop):
-    client = TelegramClient(StringSession(config["session"]), int(config["app_id"]),
-                            config["secret"], device_model="Agent UZ Railway",
-                            flood_sleep_threshold=0)
+    client = TelegramClient(
+        StringSession(config["session"]),
+        int(config["app_id"]),
+        config["secret"],
+        device_model="Agent UZ Railway",
+        flood_sleep_threshold=0,
+    )
     try:
         await client.connect()
         if not await client.is_user_authorized():
@@ -27,18 +32,25 @@ async def serve(config, stop):
         prefs = agent.load(agent.STATE) if agent.STATE.exists() else {}
         memory = None
         if config.get("memory_key"):
-            memory = Memory(agent.ROOT,bytes.fromhex(config["memory_key"]),me.id)
+            memory = Memory(agent.ROOT, bytes.fromhex(config["memory_key"]), me.id)
             memory.expire()
             print("Encrypted memory ready")
-        handler = agent.Agent(client, prefs, True, luna.Luna(config["key"]),memory=memory)
+        handler = agent.Agent(
+            client,
+            prefs,
+            True,
+            flash.Flash(config.get("flash_key", ""), config.get("backup_key", "")),
+            memory=memory,
+        )
         client.add_event_handler(handler.handle, events.NewMessage())
-        client.add_event_handler(handler.reaction,events.Raw(agent.types.UpdateMessageReactions))
+        client.add_event_handler(handler.reaction, events.Raw(agent.types.UpdateMessageReactions))
         print("READY: Telegram connected")
         waiter = asyncio.create_task(stop.wait())
         try:
             while True:
-                done,_ = await asyncio.wait([client.disconnected, waiter],
-                                            timeout=3600, return_when=asyncio.FIRST_COMPLETED)
+                done, _ = await asyncio.wait(
+                    [client.disconnected, waiter], timeout=3600, return_when=asyncio.FIRST_COMPLETED
+                )
                 if done:
                     break
                 if memory:
@@ -61,7 +73,12 @@ async def run():
     if not os.environ.get("RAILWAY_VOLUME_MOUNT_PATH") == "/data":
         raise RuntimeError("Mount Railway volume at /data")
     config = json.loads(raw)
-    config["memory_key"] = os.environ.pop("AGENT_MEMORY_KEY","")
+    config.pop("key", None)
+    config["flash_key"] = os.environ.pop("DEEPSEEK_API_KEY", "").strip()
+    print("Flash configured" if config["flash_key"] else "Flash key pending")
+    config["memory_key"] = os.environ.pop("AGENT_MEMORY_KEY", "")
+    config["backup_key"] = os.environ.pop("GROQ_API_KEY", "")
+    print("Free backup configured" if config["backup_key"] else "Free backup key absent")
     delay = 5
     while not stop.is_set():
         try:

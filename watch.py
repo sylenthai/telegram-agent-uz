@@ -32,7 +32,7 @@ def keep_awake(enabled):
 async def watch(delay=5):
     retry = 5
     while True:
-        if PAUSE.exists() or not (agent.VAULT.exists() and (ROOT / "luna.bin").exists()):
+        if PAUSE.exists() or not (agent.VAULT.exists() and (ROOT / "deepseek.bin").exists()):
             status("Pauza" if PAUSE.exists() else "Kalitlar va Telegram sessiyasi kutilmoqda")
             await asyncio.sleep(delay)
             continue

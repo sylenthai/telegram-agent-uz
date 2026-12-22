@@ -6,7 +6,7 @@ set "dir=%LOCALAPPDATA%\TelegramAgentUZ"
 if not exist "%dir%" mkdir "%dir%"
 if exist "%dir%\status.txt" type "%dir%\status.txt"
 echo.
-echo 1. Shaxsiy Telegram va Luna kalitlarini sozlash
+echo 1. Shaxsiy Telegram va Flash kalitlarini sozlash
 echo 2. Avtojavoblarni to'xtatish
 echo 3. Fon rejimini davom ettirish
 echo 4. Chiqish
@@ -16,7 +16,7 @@ if errorlevel 3 goto resume
 if errorlevel 2 goto stop
 type nul > "%dir%\paused"
 timeout /t 7 /nobreak >nul
-call START.cmd --luna --setup --reset
+call START.cmd --flash --setup --reset
 if errorlevel 1 exit /b 1
 :resume
 if exist "%dir%\paused" del "%dir%\paused"

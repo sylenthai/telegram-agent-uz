@@ -11,7 +11,6 @@ from pathlib import Path
 from telethon import TelegramClient
 from telethon.sessions import StringSession
 
-import luna
 
 CLI = shutil.which("railway.exe") or shutil.which("railway")
 if not CLI:
@@ -30,12 +29,10 @@ def upload(config, project, service, environment):
 async def setup():
     project, service, environment = sys.argv[1:]
     print("Railway loyiha:",project,"Xizmat:",service,"Muhit:",environment)
-    print("Ushbu xizmatga Telegram sessiyasi va OpenAI kaliti yuboriladi.")
+    print("Ushbu xizmatga Telegram sessiyasi yuboriladi.")
     print("Sessiya akkauntga kirish huquqini beradi. Faqat o‘zingiz boshqaradigan loyihani tanlang.")
     if input("Tasdiqlash uchun HA yozing: ").strip().upper() != "HA":
         return
-    key = getpass.getpass("Yangi OpenAI kaliti: ").strip()
-    luna.request("api.openai.com","/v1/models/"+luna.MODEL,key=key)
     app_id = int(input("Telegram API ID: "))
     secret = getpass.getpass("Telegram API hash: ").strip()
     if not re.fullmatch(r"[a-fA-F0-9]{32}",secret):
@@ -50,8 +47,8 @@ async def setup():
         session = client.session.save()
     finally:
         await client.disconnect()
-    upload(dict(app_id=app_id,secret=secret,session=session,key=key),project,service,environment)
-    print("Railway sozlamasi yuborildi. Deploy Logs ichida READY yozuvini tekshiring.")
+    upload(dict(app_id=app_id,secret=secret,session=session),project,service,environment)
+    print("Railway sozlamasi yuborildi. DEEPSEEK_API_KEY ni Variables orqali kiriting.")
 
 
 if __name__=="__main__":

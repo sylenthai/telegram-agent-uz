@@ -115,24 +115,22 @@ class Checks(unittest.IsolatedAsyncioTestCase):
             r.status = 503
             self.assertFalse(local_ai("Hi", [], "formal"))
 
-    def test_luna(self):
-        import luna
+    def test_flash(self):
+        import flash
 
-        out = {
-            "status": "completed",
-            "output": [{"type": "message", "content": [{"type": "output_text", "text": "Salom!"}]}],
-        }
-        with patch.object(luna, "request", return_value=out) as req:
-            model = luna.Luna("dummy")
+        out = {"choices": [{"message": {"content": "Salom!"}, "finish_reason": "stop"}]}
+        with patch.object(flash, "request", return_value=out) as req:
+            model = flash.Flash("dummy")
             self.assertEqual(model("Hi", [], "formal"), "Salom!")
             data = req.call_args.args[2]
-            self.assertEqual(data["model"], "gpt-5.6-luna")
-            self.assertFalse(data["store"])
+            self.assertEqual(data["model"], "deepseek-flash")
+            self.assertEqual(data["thinking"]["type"], "disabled")
+            self.assertEqual(req.call_args.args[:2], ("api.deepseek.com", "/chat/completions"))
             self.assertFalse(model("parol 1234", [], "formal"))
             req.assert_called_once()
 
     async def test_bot(self):
-        import luna
+        import flash
 
         m = {
             "message_id": 3,
@@ -142,11 +140,11 @@ class Checks(unittest.IsolatedAsyncioTestCase):
             "text": "/start",
         }
         a = agent.Agent(self.a.client, {}, True, lambda *args: "ok", self.state)
-        await a.handle(luna.Bot.event(m))
+        await a.handle(flash.Bot.event(m))
         self.assertNotIn("OpenAI", self.send.call_args.args[1])
         self.assertNotIn("mahalliy", self.send.call_args.args[1])
         m["chat"]["type"] = "group"
-        self.assertIsNone(luna.Bot.event(m))
+        self.assertIsNone(flash.Bot.event(m))
 
     async def test_watch_reconnect_and_pause(self):
         import watch
@@ -154,7 +152,7 @@ class Checks(unittest.IsolatedAsyncioTestCase):
         root = self.state.parent
         vault = root / "credentials.bin"
         vault.touch()
-        (root / "luna.bin").touch()
+        (root / "deepseek.bin").touch()
         pause = root / "paused"
         calls = []
 
@@ -410,6 +408,8 @@ class Checks(unittest.IsolatedAsyncioTestCase):
             "G.P.T.",
             "G P T-5.6",
             "Luna",
+            "DeepSeek",
+            "Groq",
             "ОпенАИ",
             "ＯｐｅｎＡＩ",
             "O\\u200bpenAI",
@@ -464,12 +464,12 @@ class Checks(unittest.IsolatedAsyncioTestCase):
 
     async def test_screenshot_sequence(self):
         from unittest.mock import Mock
-        import luna
+        import flash
 
         client = Obj(me_id=8, send_message=self.send, iter_download=Mock())
-        a = agent.Agent(client, {}, True, luna.Luna("dummy"), self.state)
+        a = agent.Agent(client, {}, True, flash.Flash("dummy"), self.state)
         words = ["yana nima qila olasan", "salom jasur yaxshimisan qandesan", "tahlil qil", "nima"]
-        with patch("luna.request") as model:
+        with patch("flash.request") as model:
             for i, (t, expected) in enumerate(
                 zip(words, ["tarjima", "qalaysiz", "Nimani tahlil", "skrinshot"]), 1
             ):
@@ -558,7 +558,7 @@ class Checks(unittest.IsolatedAsyncioTestCase):
         self.send.return_value = Obj(id=199)
         a = agent.Agent(self.a.client, {}, True, state=self.state, memory=store)
         await a.handle(msg(1, "/help"))
-        self.assertIn("30 kun", self.send.call_args.args[1])
+        self.assertIn("o‘chirilguncha", self.send.call_args.args[1])
         await a.handle(msg(2, "Ha", reply_to_msg_id=199))
         with patch.object(a, "model", return_value="Nimani tahlil qilay?") as model:
             await a.handle(msg(3, "Tahlil qil"))
@@ -815,7 +815,7 @@ class Checks(unittest.IsolatedAsyncioTestCase):
         found = str(b.context(42, "Velosipedim qanaqa edi?"))
         self.assertIn("binafsha", found)
         self.assertNotIn("moviy", found)
-        self.assertNotIn("Samarqand", found)
+        self.assertIn("Samarqand", found)
         self.assertIn("Samarqand", str(b.context(42, "Qachon?", 6)))
         self.assertNotIn("Eskirgan", str(b.context(42, "Birinchi xabarni top")))
         await b.handle(msg(80, "/forget"))
@@ -864,18 +864,159 @@ class Checks(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.send.call_args.args[1], "10.")
 
     def test_billing_backoff_and_recovery(self):
-        import luna
+        import flash
 
-        model = luna.Luna("dummy")
+        model = flash.Flash("dummy")
         with (
             patch.object(
-                luna, "request", side_effect=luna.ServiceError("AI HTTP 429 insufficient_quota")
+                flash, "request", side_effect=flash.ServiceError("AI HTTP 429 insufficient_quota")
             ) as req,
             patch("builtins.print"),
         ):
             self.assertEqual(model("Salom", [], ""), "")
             self.assertEqual(model("Salom", [], ""), "")
             req.assert_called_once()
-            with patch("luna.time.monotonic", return_value=model.retry_at + 1):
+            with patch("flash.time.monotonic", return_value=model.retry_at + 1):
                 model("Salom", [], "")
                 self.assertEqual(req.call_count, 2)
+
+    def test_flash_fallback_isolated(self):
+        import flash
+
+        ok = {"choices": [{"message": {"content": "Toshkent."}, "finish_reason": "stop"}]}
+        for exc in (
+            TimeoutError(),
+            flash.ServiceError("Flash HTTP 402"),
+            flash.ServiceError("Flash HTTP 429"),
+            flash.ServiceError("Flash HTTP 503"),
+            {"choices": []},
+        ):
+            with patch.object(flash, "request", side_effect=[exc, ok]) as req, patch("builtins.print"):
+                model = flash.Flash("primary", "secondary")
+                self.assertEqual(model("Poytaxt qaysi?", [], "", backup=True), "Toshkent.")
+                self.assertEqual(req.call_args_list[0].args[3], "primary")
+                self.assertEqual(req.call_args_list[1].args[0], "api.groq.com")
+                self.assertEqual(req.call_args_list[1].args[3], "secondary")
+                self.assertEqual(req.call_args_list[1].args[2]["model"], flash.BACKUP)
+        with patch.object(
+            flash, "request", return_value={"choices": [{"finish_reason": "content_filter"}]}
+        ) as req:
+            self.assertFalse(flash.Flash("primary", "secondary")("test", [], "", backup=True))
+            req.assert_called_once()
+        with patch.object(flash, "request") as req:
+            self.assertFalse(flash.Flash("", "secondary")("test", [], ""))
+            req.assert_not_called()
+
+    async def test_full_history_isolation_and_deleted_conversation(self):
+        import privacy, os
+
+        store = privacy.Memory(self.state.parent, os.urandom(32), 8)
+        a = agent.Agent(self.a.client, {}, True, state=self.state, memory=store)
+        self.send.return_value = Obj(id=400)
+        await a.handle(msg(1, "/help"))
+        await a.handle(msg(2, "Ha", reply_to_msg_id=400))
+        self.assertIn(42, a.full)
+        with patch.object(a, "model", return_value="Mayli.") as model:
+            await a.handle(msg(3, "Birinchi mavzu tog‘ sayohati."))
+            self.assertEqual(model.call_args.args[1], [])
+            await a.handle(msg(4, "Chimganga boramiz", out=True))
+            await a.handle(msg(5, "Tushunarli."))
+            self.assertIn("Chimganga", str(model.call_args.args[1]))
+            await a.handle(msg(6, "parol 123456"))
+        self.assertNotIn("123456", str(list(store.entries(42, full=True))))
+        with patch("privacy.time.time", return_value=time.time() - 90 * 86400):
+            store.append(42, 7, 8, "Chamadan rangi kulrang.", "Yaxshi", full=True)
+        for i in range(9, 220):
+            store.append(42, i, i + 300, "Unrelated question " + "x" * 130, "Izoh", full=True)
+        store.expire()
+        b = agent.Agent(self.a.client, agent.load(self.state), True, state=self.state, memory=store)
+        self.assertIn("kulrang", str(b.context(42, "Chamadan rangi nima?")))
+        self.assertIn("Chimganga", str(b.context(42, "Nima?", 4)))
+        self.assertFalse(b.context(43, "Chamadan"))
+        self.assertGreater(len(b.context(42, "nima?")), 24)
+        await b.handle(msg(300, "/forget"))
+        self.assertFalse(list(store.entries(42, full=True)))
+        self.assertFalse(b.full)
+
+    async def test_full_auto_file_and_privacy(self):
+        import privacy, os, flash
+
+        data = b"Olma va anor"
+
+        async def download(*args, **kwargs):
+            yield data
+
+        self.a.client.iter_download = download
+        store = privacy.Memory(self.state.parent, os.urandom(32), 8)
+        a = agent.Agent(self.a.client, {}, True, flash.Flash("test"), self.state, store)
+        self.send.return_value = Obj(id=56)
+        await a.handle(msg(1, "/help"))
+        await a.handle(msg(2, "Ha", reply_to_msg_id=56))
+        info = Obj(name="fruit.txt", size=len(data), mime_type="text/plain")
+
+        def attachment(i, **kwargs):
+            return msg(i, "", document=True, photo=None, file=info, media=Obj(), **kwargs)
+
+        with patch.object(
+            flash, "request", return_value={"choices": [{"message": {"content": "Ikki meva."}}]}
+        ) as req:
+            await a.handle(attachment(3))
+            self.assertIn("Olma", str(req.call_args.args[2]["messages"][-1]))
+            self.assertEqual(self.send.call_args.args[1], "Ikki meva.")
+            await a.handle(attachment(4, noforwards=True))
+            await a.handle(attachment(5, uid=43))
+            req.assert_called_once()
+            self.assertNotIn("Olma", str(list(store.entries(42, full=True))))
+        await a.handle(msg(6, "/off"))
+        self.assertNotIn(42, a.full)
+
+    def test_image_format_and_local_document(self):
+        import flash, media
+
+        pic = media.payload(".png", b"\x89PNG\r\n\x1a\n1234IHDRx")
+        out = flash.payload("Rasm", [], "", pic)
+        self.assertTrue(
+            out["messages"][-1]["content"][1]["image_url"]["url"].startswith("data:image/png;base64,")
+        )
+        self.assertIn(
+            "2 qator", media.local_summary(media.payload(".csv", b"name,color\nfruit,red"), "")
+        )
+        self.assertFalse(media.local_summary(media.payload(".txt", b"Bu yerda kod 123456"), ""))
+
+    async def test_no_repeated_prompt_even_if_echoed(self):
+        from brain import permission_prompt
+
+        bad = "Bu savol, keyingi xabarlar va tahlil so‘ragan fayllaringizni shu chatda tashqi AI bilan ko‘rib chiqaymi? Ha yoki yo‘q."
+        self.assertTrue(permission_prompt(bad))
+        self.a.enable(42)
+        with patch.object(self.a, "model", return_value=bad):
+            for i, t in enumerate(
+                ("Salom", "Yaxshi", "Tushunmadim", "Qanday qilib", "Yana", "Tahlil qil"), 1
+            ):
+                await self.a.handle(msg(i, t))
+                self.assertFalse(permission_prompt(self.send.call_args.args[1]))
+        self.assertFalse(self.a.offers)
+
+    def test_flash_key_validation(self):
+        import flash
+
+        with patch.object(flash, "request", return_value={"data": [{"id": flash.MODEL}]}) as req:
+            flash.validate_key("sk-" + "b" * 22)
+            self.assertEqual(req.call_args.args, ("api.deepseek.com", "/models"))
+            with self.assertRaises(flash.ServiceError):
+                flash.validate_key("sk-proj-" + "b" * 22)
+            req.assert_called_once()
+
+    def test_preserve_existing_external_scope(self):
+        import flash
+
+        a = agent.Agent(
+            self.a.client,
+            {"42": "luna-enabled-v3", "43": "luna-enabled-v2"},
+            True,
+            flash.Flash("dummy"),
+            self.state,
+        )
+        self.assertIn(42, a.ai)
+        self.assertNotIn(43, a.ai)
+        self.assertFalse(a.full)

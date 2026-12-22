@@ -33,6 +33,13 @@ HIDDEN = (
     "опенэй",
     "ollama",
     "qwen",
+    "deepseek",
+    "дипсик",
+    "дипсикфлэш",
+    "deepseekflash",
+    "groq",
+    "грок",
+    "alibaba",
     "railway",
     "telethon",
     "systemprompt",
@@ -106,6 +113,9 @@ class Memory:
                     "CREATE TABLE IF NOT EXISTS history (uid INTEGER, stamp INTEGER, id INTEGER, reply INTEGER, sealed BLOB NOT NULL, PRIMARY KEY(uid, id))"
                 )
                 db.execute("CREATE INDEX IF NOT EXISTS history_time ON history(uid, stamp)")
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS transcript (uid INTEGER, stamp INTEGER, id INTEGER, reply INTEGER, sealed BLOB NOT NULL, PRIMARY KEY(uid,id))"
+                )
                 yield db
         finally:
             db.close()
@@ -113,25 +123,41 @@ class Memory:
     def _aad(self, uid, stamp, mid, reply):
         return f"{self.folder.name}/{uid}/{stamp}/{mid}/{reply}".encode()
 
-    def append(self, uid, mid, reply, question, answer):
+    def append(self, uid, mid, reply, question, answer, *, full=False):
         stamp = int(time.time())
         reply = reply if type(reply) is int else 0
         nonce = os.urandom(12)
         data = json.dumps([question, answer], ensure_ascii=False).encode()
-        sealed = nonce + self.cipher.encrypt(nonce, data, self._aad(uid, stamp, mid, reply))
+        aad = self._aad(uid, stamp, mid, reply)
+        if full:
+            aad += b"/transcript"
+        sealed = nonce + self.cipher.encrypt(nonce, data, aad)
         with self._db() as db:
             db.execute(
-                "INSERT OR IGNORE INTO history VALUES(?,?,?,?,?)", (uid, stamp, mid, reply, sealed)
+                (
+                    "INSERT OR REPLACE INTO transcript VALUES(?,?,?,?,?)"
+                    if full
+                    else "INSERT OR IGNORE INTO history VALUES(?,?,?,?,?)"
+                ),
+                (uid, stamp, mid, reply, sealed),
             )
 
-    def entries(self, uid, limit=-1):
+    def entries(self, uid, limit=-1, *, full=False, exclude=()):
+        # The old table remains subject to the original 30-day retention period.
+        sql = "SELECT stamp,id,reply,sealed,0 FROM history WHERE uid=? AND stamp>?"
+        params = [uid, int(time.time()) - 30 * 86400]
+        if full:
+            sql += " UNION ALL SELECT stamp,id,reply,sealed,1 FROM transcript WHERE uid=?"
+            params.append(uid)
         with self._db() as db:
-            rows = db.execute(
-                "SELECT stamp,id,reply,sealed FROM history WHERE uid=? AND stamp>? ORDER BY id DESC LIMIT ?",
-                (uid, int(time.time()) - 30 * 86400, limit),
-            )
-            for stamp, mid, reply, sealed in rows:
-                raw = self.cipher.decrypt(sealed[:12], sealed[12:], self._aad(uid, stamp, mid, reply))
+            rows = db.execute(sql + " ORDER BY id DESC LIMIT ?", (*params, limit))
+            for stamp, mid, reply, sealed, permanent in rows:
+                if mid in exclude:
+                    continue
+                aad = self._aad(uid, stamp, mid, reply)
+                if permanent:
+                    aad += b"/transcript"
+                raw = self.cipher.decrypt(sealed[:12], sealed[12:], aad)
                 yield mid, reply, *json.loads(raw)
 
     def owner_settings(self):
@@ -152,6 +178,7 @@ class Memory:
         if (self.folder / "history.sqlite3").exists():
             with self._db() as db:
                 db.execute("DELETE FROM history WHERE uid=?", (uid,))
+                db.execute("DELETE FROM transcript WHERE uid=?", (uid,))
         self.path(uid).unlink(missing_ok=True)
         self.path(uid).with_suffix(".topic").unlink(missing_ok=True)
 
@@ -199,7 +226,7 @@ class Memory:
         if not path.exists():
             return None
         if path.stat().st_mtime < time.time() - 30 * 86400:
-            self.clear(uid)
+            path.unlink(missing_ok=True)
             return None
         return self._open(path)
 

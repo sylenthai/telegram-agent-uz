@@ -9,8 +9,8 @@
 !AI-setup.cmd
 !LOGOUT.cmd
 
-!luna.py
-!LUNA.cmd
+!flash.py
+!FLASH.cmd
 !watch.py
 !CONTROL.cmd
 !install.ps1

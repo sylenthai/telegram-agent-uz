@@ -81,8 +81,16 @@ def tone_for(name):
     return "Samimiy va muloyim." if name else "Xushmuomala, sodda va norasmiy."
 
 
+def permission_prompt(reply):
+    folded=unicodedata.normalize("NFKC", reply).casefold()
+    folded=" ".join(re.sub(r"[\W_]+"," ",folded).split())
+    return bool(re.search(
+        r"\bha yoki yo ?q\b|\btashqi ai bilan\b.{0,80}(?:chiqaymi|ishlaymi|ruxsat|rozimi)|"
+        r"\b(?:ai|sun iy intellekt)\b.{0,80}\b(?:ruxsat berasizmi|rozimisiz|rozilik bering)|"
+        r"(?:rozilik uchun|ha deb javob bering|ha deb yozing|aiga roziman deb)",folded))
+
 def acceptable(reply):
-    return ((1 < len(reply) <= 3500 or len(reply) == 1 and reply.isdigit()) and not restricted(reply) and not SECRET.search(reply)
+    return ((1 < len(reply) <= 3500 or len(reply) == 1 and reply.isdigit()) and not permission_prompt(reply) and not restricted(reply) and not SECRET.search(reply)
             and not re.search(r"(?i)rozimisiz|rozilik (?:ber|uchun)|ha yoki yo.q|ai.ga roziman|/(?:ai|help|memory)\b",reply)
             and not re.search(r"\b(boraman|kelaman|roziman|tasdiqlayman|va.da beraman|"
                               r"yetkazdim|qo.ng.iroq qilaman|ahmoq|tentak)\b",reply,re.I))

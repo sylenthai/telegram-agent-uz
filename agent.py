@@ -9,7 +9,7 @@ import time
 from collections import defaultdict, deque
 from pathlib import Path
 
-import luna
+import flash
 import media
 from dialogue import Chat, calculate, local_turn, safe_address, normalize, ANALYZE
 from privacy import PRIVATE, identity_reply, outgoing, restricted
@@ -30,7 +30,7 @@ if sys.platform == "win32":
     import win32api
 from telethon import TelegramClient, events, errors
 from telethon.sessions import StringSession
-from brain import SECRET, SAFE, NOTICE, natural, address, basic, local_ai, tone_for
+from brain import SECRET, SAFE, NOTICE, natural, address, basic, local_ai, tone_for, permission_prompt
 
 ROOT = (
     Path(os.environ["LOCALAPPDATA"]) / "TelegramAgentUZ" if sys.platform == "win32" else Path("/data")
@@ -65,8 +65,13 @@ class Agent:
         self.memory = memory
         self.state = state or STATE
         self.model = model or local_ai
-        self.notice = luna.NOTICE if model else NOTICE
-        self.mode = "luna" if model else "notice"
+        self.notice = flash.NOTICE if model else NOTICE
+        self.mode = "flash" if model else "notice"
+        # Keep choices for the same external-AI scope. Legacy provider-only opt-ins are not reused.
+        if model:
+            for key, value in list(prefs.items()):
+                if key.isdigit() and value in ("luna-notice-v3", "luna-enabled-v3"):
+                    prefs[key] = value.replace("luna-", "flash-")
         self.offered = self.mode + "-notice-v3"
         self.enabled = self.mode + "-enabled-v3"
         self.legacy = self.mode + "-enabled-v2"
@@ -85,6 +90,7 @@ class Agent:
         self.newest = {}
         self.busy = asyncio.Semaphore(3)
         self.pending = {}
+        self.pending_ids = {}
         self.greeted = {}
         self.chats = defaultdict(Chat)
         self.extended = set()
@@ -95,6 +101,7 @@ class Agent:
             for uid in self.ai
             if memory and self.prefs.get(f"archive:{uid}") and not self.prefs.get(f"no-memory:{uid}")
         }
+        self.full = {uid for uid in self.archived if self.prefs.get(f"full:{uid}")}
         self.profile = {}
         if memory:
             try:
@@ -115,7 +122,7 @@ class Agent:
         self.peers = {}
         self.files = asyncio.Semaphore(1)
         self.file_calls = deque()
-        self.cloud = isinstance(model, luna.Luna) and hasattr(client, "iter_download")
+        self.cloud = isinstance(model, flash.Flash) and hasattr(client, "iter_download")
 
     async def send(self, uid, peer, text):
         text = outgoing(text)
@@ -135,7 +142,11 @@ class Agent:
         save(self.state, self.prefs)
         self.ai.add(uid)
         if extended and self.memory:
-            self.enable_memory(uid, archive=extended == "archive")
+            if extended == "full":
+                self.full.add(uid)
+                self.prefs[f"full:{uid}"] = True
+                self.chats[uid].last_file = None
+            self.enable_memory(uid, archive=extended in ("archive", "full"))
         self.offers.pop(uid, None)
         self.pending.pop(uid, None)
 
@@ -173,11 +184,49 @@ class Agent:
         )
         self.persist(uid)
 
+    def model_call(self, uid, *args):
+        if uid in self.full and isinstance(self.model, flash.Flash):
+            return self.model(*args, backup=True)
+        return self.model(*args)
+
+    def transcript_safe(self, event, text):
+        return (
+            event.chat_id in self.full
+            and text
+            and not text.startswith("/")
+            and not event.media
+            and not event.via_bot_id
+            and not event.fwd_from
+            and not getattr(event, "noforwards", False)
+            and not getattr(event, "photo", None)
+            and not getattr(event, "document", None)
+            and len(text) <= 4096
+            and not identity_reply(text)
+            and not SECRET.search(text)
+            and not media.PRIVATE.search(text)
+            and not permission_prompt(text)
+            and time.time() - event.date.timestamp() <= 90
+        )
+
+    def record_line(self, event, text):
+        if self.transcript_safe(event, text):
+            try:
+                self.memory.append(
+                    event.chat_id,
+                    event.id,
+                    0,
+                    "" if event.out else text,
+                    "[Egasi yozgan] " + text if event.out else "",
+                    full=True,
+                )
+            except Exception:
+                print("Transcript write unavailable")
+
     async def analyze(self, event, text, uid, current_id):
         ext = media.descriptor(event)
         if not ext:
             return media.FORMATS
-        if not media.ASK.search(text):
+        if uid not in self.full and not media.ASK.search(text):
             return "Tahlil kerak bo‘lsa, faylni savolingiz bilan birga yuboring. Maxfiy hujjatlarni yubormang."
         if self.prefs.get(str(uid)) == "disabled":
             return "AI o‘chiq. Ruxsat haqida ma’lumot olish uchun /help yuboring."
@@ -200,7 +249,14 @@ class Agent:
                 payload = await media.read(self.client, event, ext)
                 if uid not in self.ai or self.newest.get(uid) != current_id:
                     return ""
-                answer = await asyncio.to_thread(self.model, text, [], tone_for(""), payload)
+                if uid in self.full and not media.ASK.search(text):
+                    text = (
+                        "Yuborilgan materialni qisqacha tushuntiring. Matn bo‘lsa asosiy mazmunini ayting. "
+                        + text
+                    )
+                answer = await asyncio.to_thread(self.model_call, uid, text, [], tone_for(""), payload)
+                if not answer:
+                    answer = await asyncio.to_thread(media.local_summary, payload, text)
                 return (
                     answer
                     or "Faylni ishonchli tahlil qila olmadim. Kerakli qismini matn qilib yubora olasizmi?"
@@ -218,6 +274,9 @@ class Agent:
         self.topic_loaded.discard(uid)
         self.extended.discard(uid)
         self.archived.discard(uid)
+        self.full.discard(uid)
+        self.prefs.pop(f"full:{uid}", None)
+        self.pending_ids.pop(uid, None)
         self.prefs.pop(f"archive:{uid}", None)
         self.prefs.pop(f"tone:{uid}", None)
         self.persistent.discard(uid)
@@ -252,7 +311,9 @@ class Agent:
                 self.extended.add(uid)
                 record = [
                     item
-                    for _, _, q, a in reversed(list(self.memory.entries(uid, limit=12)))
+                    for _, _, q, a in reversed(
+                        list(self.memory.entries(uid, limit=12, full=uid in self.full))
+                    )
                     for item in message_pair(q, a)
                 ]
             if record is not None:
@@ -274,7 +335,7 @@ class Agent:
     def context(self, uid, question="", quoted=None):
         self.restore(uid)
         if uid in self.archived:
-            return select_history(self.memory.entries(uid), question, quoted)
+            return select_history(self.memory.entries(uid, full=uid in self.full), question, quoted)
         turns = list(self.history[uid])
         if len(turns) <= 6 or not question:
             return turns[-6:]
@@ -410,9 +471,9 @@ class Agent:
         ]
         answer = ""
         try:
-            async with asyncio.timeout(15):
+            async with asyncio.timeout(17):
                 async with self.busy:
-                    answer = await asyncio.to_thread(self.model, text, history, tone)
+                    answer = await asyncio.to_thread(self.model_call, uid, text, history, tone)
                     if (
                         answer
                         and repeated(answer, previous)
@@ -420,7 +481,8 @@ class Agent:
                         and not re.search(r"takrorla|qaytar|aynan|repeat|повтори", text, re.I)
                     ):
                         alternate = await asyncio.to_thread(
-                            self.model,
+                            self.model_call,
+                            uid,
                             text,
                             history,
                             tone
@@ -465,6 +527,7 @@ class Agent:
             self.jobs.pop(uid).cancel()
         if event.out:
             self.learn_style(uid, event)
+            self.record_line(event, event.raw_text.strip())
             if uid not in self.persistent:
                 self.history.pop(uid, None)
             self.clear_recent(uid)
@@ -488,7 +551,7 @@ class Agent:
         phrase = cmd.strip().rstrip(".! ").replace("‘", "'").replace("’", "'").replace("ʻ", "'")
         if re.fullmatch(r"(?:ai|sun'iy intellekt) ?(?:ni )?o'chir(?:ing)?|ai ?ga rozi emasman", phrase):
             cmd = "/off"
-        if phrase in ("uzoq xotirani yoq", "/tarix"):
+        if phrase in ("uzoq xotirani yoq", "/tarix", "/avto"):
             cmd = "/tarix"
         if phrase in ("aini yoq", "ai ni yoq", "ai yordam", "ai sozlamalari"):
             cmd = "/help"
@@ -548,9 +611,13 @@ class Agent:
             "ai bilan ishlashga roziman",
         ):
             cmd = "accept"
-            if self.ready and (
-                self.prefs.get(key) in (self.offered, self.enabled)
-                or (self.prefs.get(key) == self.legacy and uid in self.offers)
+            if (
+                self.ready
+                and (direct or self.prefs.get(f"extended:{uid}") != "full")
+                and (
+                    self.prefs.get(key) in (self.offered, self.enabled)
+                    or (self.prefs.get(key) == self.legacy and uid in self.offers)
+                )
             ):
                 self.enable(uid)
         if (
@@ -562,7 +629,9 @@ class Agent:
             and len(text) <= 4096
             and not SECRET.search(text)
         ):
+            self.record_line(event, text)
             prior = self.pending.get(uid, [])
+            self.pending_ids[uid] = ((self.pending_ids.get(uid, []) if prior else []) + [event.id])[-4:]
             batch = (prior + [text])[-4:]
             self.pending[uid] = batch
             text = "\n".join(batch)
@@ -583,6 +652,7 @@ class Agent:
             if self.jobs.get(uid) is job:
                 self.jobs.pop(uid, None)
                 self.pending.pop(uid, None)
+                self.pending_ids.pop(uid, None)
 
     def remember_choice(self, uid, chat, text):
         phrase = normalize(text)
@@ -665,14 +735,16 @@ class Agent:
         if cmd == "/keep":
             answer = "Xo‘p, avvalgi sozlama qoldi."
         elif cmd == "/tarix" and self.memory and self.ready:
-            if uid in self.archived:
-                answer = "Bu chatning 30 kunlik matn xotirasi yoqilgan."
+            if uid in self.full:
+                answer = "Bu chatda to‘liq xotira va avtomatik tahlil yoqilgan."
             else:
                 offer = True
         elif cmd == "/forget":
             answer = "Shu suhbat xotirasini tozaladim."
         elif cmd == "/memory":
-            if uid in self.archived:
+            if uid in self.full:
+                answer = "To‘liq xotira yoqilgan. O‘chirish uchun «Xotirani tozala» deb yozing."
+            elif uid in self.archived:
                 answer = "30 kunlik xotira yoqilgan. O‘chirish uchun «Xotirani tozala» deb yozing."
             elif self.memory and ai_on:
                 self.enable_memory(uid)
@@ -687,13 +759,17 @@ class Agent:
             answer = "Bo‘ldi, savolingizni yozavering."
         elif cmd == "/start":
             answer = "Salom! Marhamat, yozavering."
-        elif cmd in ("accept", "/help"):
+        elif cmd == "accept":
+            answer = "AI sozlamalari /help orqali ochiladi."
+        elif cmd == "/help":
             if self.ready and state != self.enabled:
                 offer = True
             else:
                 answer = "Savolingizni yozing. AI javoblarini to‘xtatish uchun «AIni o‘chir» deng."
             if self.memory and cmd == "/help" and not offer:
-                if uid in self.archived:
+                if uid in self.full:
+                    answer += " To‘liq xotira yoqilgan. /forget uni o‘chiradi."
+                elif uid in self.archived:
                     answer += (
                         " 30 kunlik xotira yoqilgan. O‘chirish uchun «Xotirani tozala» deb yozing."
                     )
@@ -745,7 +821,9 @@ class Agent:
                     chat.last_file = source
                     asyncio.get_running_loop().call_later(300, self.expire_file, uid, source.id)
                     topic = "file"
-                    if not media.ASK.search(text):
+                    if uid in self.full and state == self.enabled:
+                        answer = await self.analyze(source, text, uid, event.id)
+                    elif not media.ASK.search(text):
                         answer = "Nimaga e’tibor beray? Masalan, «Qisqacha xulosa qil» deb yozing."
                     elif state == self.enabled:
                         answer = await self.analyze(source, text, uid, event.id)
@@ -789,7 +867,14 @@ class Agent:
                         if uid in self.archived:
                             try:
                                 history = await asyncio.to_thread(
-                                    select_history, self.memory.entries(uid), text, quoted
+                                    select_history,
+                                    self.memory.entries(
+                                        uid,
+                                        full=uid in self.full,
+                                        exclude=tuple(self.pending_ids.get(uid, ())),
+                                    ),
+                                    text,
+                                    quoted,
                                 )
                             except Exception:
                                 print("Archive search unavailable")
@@ -854,11 +939,16 @@ class Agent:
         if offer:
             answer = self.notice
             if self.memory:
-                answer = (
-                    "Shu chatdagi yangi matnli savol-javoblar 30 kun shifrlab saqlanadi. AI savolingizga tegishli qismlarni ham ko‘radi. "
-                    + answer
-                )
+                answer = "Bu chatdagi yangi matnlar o‘chirilguncha shifrlab saqlanadi. Asosiy yoki zaxira tashqi AI suhbatning kerakli qismlari, yangi rasm va fayllarni avtomatik tahlil qiladi. Yoqish uchun shu xabarga «Ha» deb javob bering. O‘chirish uchun /off."
             topic = "permission"
+        if not offer and permission_prompt(answer):
+            remember = False
+            answer = (
+                local_turn(text, name, chat.topic, self.cloud).answer
+                or calculate(text)
+                or conversational(text)
+                or "Qaysi qismini tushuntiray?"
+            )
         if outgoing(answer) != answer:
             remember = False
             answer = PRIVATE
@@ -896,7 +986,7 @@ class Agent:
             self.offers[uid] = result.id
             self.peers[uid] = peer
             if self.memory:
-                self.prefs[f"extended:{uid}"] = "archive"
+                self.prefs[f"extended:{uid}"] = "full"
             if isinstance(result.id, int):
                 self.prefs[f"offer:{uid}"] = result.id
             if state not in (self.legacy, self.enabled):
@@ -938,7 +1028,17 @@ class Agent:
             and not self.prefs.get(f"no-memory:{uid}")
             and answer not in (SAFE, PRIVATE)
         ):
-            if uid in self.archived:
+            if uid in self.full:
+                if self.transcript_safe(event, event.raw_text.strip()):
+                    self.memory.append(
+                        uid,
+                        event.id,
+                        getattr(result, "id", 0),
+                        event.raw_text.strip(),
+                        answer,
+                        full=True,
+                    )
+            elif uid in self.archived:
                 self.memory.append(
                     uid,
                     event.id,
@@ -968,10 +1068,10 @@ def available():
 async def main(background=False, on_ready=None):
     model = None
     if background:
-        model = luna.Luna(load(ROOT / "luna.bin")["key"])
-    elif "--luna" in sys.argv:
-        bot = luna.Bot() if "--bot" in sys.argv else None
-        model = luna.configure(ROOT, load, save, bot, "--reset" in sys.argv)
+        model = flash.Flash(load(ROOT / "deepseek.bin")["key"])
+    elif "--flash" in sys.argv:
+        bot = flash.Bot() if "--bot" in sys.argv else None
+        model = flash.configure(ROOT, load, save, bot, "--reset" in sys.argv)
         if bot:
             path = ROOT / f"bot-{bot.me_id}.bin"
             prefs = load(path) if path.exists() else {}
@@ -1030,7 +1130,7 @@ async def main(background=False, on_ready=None):
             on_ready()
         print(
             "Agent faol. To‘xtatish: Ctrl+C. AI:",
-            luna.MODEL if model else "mahalliy",
+            flash.MODEL if model else "mahalliy",
             "tayyor" if ready else "o‘chiq",
         )
         await client.run_until_disconnected()
@@ -1044,7 +1144,7 @@ if __name__ == "__main__":
         sys.exit("Agent allaqachon ishlayapti.")
     try:
         asyncio.run(main())
-    except luna.ServiceError as exc:
+    except flash.ServiceError as exc:
         sys.exit(str(exc))
     except KeyboardInterrupt:
         pass
