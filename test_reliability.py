@@ -877,3 +877,67 @@ class Reliability(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(flash.Gemini("dummy")("Savol", [], ""), "Javob tayyor.")
             self.assertEqual(request.call_count, 3)
             self.assertGreater(sleep.call_args_list[1].args[0], sleep.call_args_list[0].args[0])
+
+    async def test_contact_chat_keeps_context_and_responds_to_creative_requests(self):
+        for uid, known in ((74, True), (75, False)):
+            answers = []
+            for i, text in enumerate(
+                (
+                    "QANDAYSAN",
+                    "YOMON BOLA",
+                    "NIMA HAQIDA",
+                    "TEKTAK GAP AYT",
+                    "MENGA SHER YOZIB BER QUYOSH HAQIDA",
+                    "Yana",
+                    "Oy haqida ham",
+                ),
+                1,
+            ):
+                event = msg(i, text, uid=uid)
+                event.get_sender.return_value.contact = known
+                await self.a.handle(event)
+                answer = self.client.send_message.call_args.args[1]
+                self.assertFalse(agent.generic_reply(answer))
+                self.assertFalse(agent.permission_prompt(answer))
+                answers.append(answer)
+            self.assertIn("qalaysiz", answers[0])
+            self.assertIn("Hazil", answers[1])
+            self.assertIn("gapingiz", answers[2])
+            self.assertIn("budilnik", answers[3])
+            self.assertIn("Quyosh", answers[4])
+            self.assertEqual(len(answers[4].splitlines()), 4)
+            self.assertIn("Quyosh", answers[5])
+            self.assertIn("Oy", answers[6])
+            self.assertEqual(len(set(answers)), len(answers))
+        self.model.assert_not_called()
+
+    async def test_contact_poem_followups_do_not_leak_between_senders(self):
+        await self.a.handle(msg(1, "Bir she’r yozib bering", uid=71))
+        self.assertIn("mavzuda", self.client.send_message.call_args.args[1])
+        await self.a.handle(msg(2, "Bahor haqida", uid=71))
+        self.assertIn("Bahor", self.client.send_message.call_args.args[1])
+        await self.a.handle(msg(3, "Yana", uid=72))
+        self.assertNotIn("Bahor", self.client.send_message.call_args.args[1])
+        await self.a.handle(msg(4, "Quyosh haqida 8 qator she’r yozing", uid=71))
+        self.assertIn("Quyosh", self.client.send_message.call_args.args[1])
+        self.assertEqual(
+            len([s for s in self.client.send_message.call_args.args[1].splitlines() if s.strip()]), 8
+        )
+        self.model.assert_not_called()
+
+    async def test_contact_uses_model_after_explicit_permission_and_restart(self):
+        await self.a.handle(msg(1, "/help", uid=81))
+        await self.a.handle(msg(2, "Ha", uid=81, reply_to_msg_id=555))
+        b = agent.Agent(self.client, self.a.prefs.copy(), True, self.model, self.state, self.memory)
+        self.model.return_value = "Osmonni yoritar quyosh.\nYangi tong keladi."
+        await b.handle(msg(3, "Quyosh haqida she’r yozing", uid=81))
+        self.model.assert_called_once()
+        self.assertEqual(self.client.send_message.call_args.args[1], self.model.return_value)
+        self.assertIn(81, b.full)
+        self.assertNotIn(80, b.ai)
+
+    async def test_ai_stock_phrase_does_not_replace_poem(self):
+        self.model.return_value = "Shu haqda yana bir oz aytib berasizmi?"
+        await self.a.handle(msg(1, "Menga quyosh haqida she'r yoz"))
+        self.assertEqual(self.model.call_count, 2)
+        self.assertIn("Quyosh", self.client.send_message.call_args.args[1])

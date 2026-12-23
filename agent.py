@@ -18,6 +18,7 @@ from telethon.tl import types, functions
 from dialogue import (
     conversational,
     local_details,
+    social_turn,
     local_review,
     recent_request,
     recall_locally,
@@ -1430,6 +1431,10 @@ class Agent:
                 turn = local_turn(
                     text, name, chat.topic, self.cloud, ai_on and bool(self.history.get(uid))
                 )
+                if plain and not ai_on and not answer and not text.startswith("/"):
+                    social = social_turn(text, chat)
+                    if social.answer:
+                        answer, topic = social.answer, social.topic
                 if not answer and turn.answer and not (ai_on and plain):
                     answer, topic = turn.answer, turn.topic
                 if not answer:
@@ -1494,7 +1499,9 @@ class Agent:
                         )
                         topic = turn.topic or "answer"
                     if not answer and ai_on and plain:
-                        local = local_details(text, chat, self.profile, remember=False)
+                        local = social_turn(text, chat)
+                        if not local.answer:
+                            local = local_details(text, chat, self.profile, remember=False)
                         if local.answer:
                             answer, topic = local.answer, local.topic
                     if not answer:
@@ -1505,17 +1512,21 @@ class Agent:
                             or conversational(text)
                             or basic(text, name)
                         )
-                        if "jihat" in answer or "ochib bera olasizmi" in answer:
+                        if answer.endswith(
+                            (
+                                "Qaysi jihati bo‘yicha yordam kerak?",
+                                "qaysi jihati bo‘yicha yordam kerak?",
+                                "ochib bera olasizmi?",
+                            )
+                        ):
                             if ai_on:
                                 answer = "Hozir javobni tekshira olmadim. Birozdan keyin yana urinib ko‘ring."
                             else:
                                 topic = "clarify"
                                 if "?" in text or "ochib bera olasizmi" in answer:
-                                    answer = (
-                                        "Bu savolga aniq javobim yo‘q. Taxmin qilib sizni adashtirmay."
-                                    )
+                                    answer = "Hozir bu savolga ishonchli javob bera olmayman."
                                 else:
-                                    answer = "Shu haqda yana bir oz aytib berasizmi?"
+                                    answer = "Gapingizni to‘liq tushunmadim. Nimani nazarda tutdingiz?"
         if (
             not offer
             and not remember

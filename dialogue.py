@@ -97,6 +97,7 @@ class Chat:
     reacted: float = -3600
     preferences: dict = field(default_factory=dict)
     proposal: str = ""
+    verse_subject: str = ""
 
     def active_preferences(self):
         # Expire each field independently, even if the conversation stays active.
@@ -108,6 +109,7 @@ class Chat:
         if time.monotonic() - self.touched > 1200:
             self.topic = ""
             self.proposal = ""
+            self.verse_subject = ""
             self.last_answer = self.prev_answer = ""
             if not keep_alias:
                 self.alias = ""
@@ -242,6 +244,188 @@ def local_review(messages, count):
     if not any((greeting, thanks, meeting, questions, repeated_count, frustrated)):
         report.append("Bu matnlarda aniq savol yoki uchrashuv taklifini ajrata olmadim.")
     return " ".join(report)
+
+
+def choose_fresh(choices, chat):
+    for item in choices:
+        if item not in (chat.last_answer, chat.prev_answer):
+            return item
+    return choices[-1]
+
+
+JOKES = (
+    "Bugun budilnik bilan kelishib oldik. U ertalab jiringlamaydi, men esa uni devorga otmayman.",
+    "Muzlatkichni beshinchi marta ochsam, ichidagi pomidor ham «O‘zing nima qidiryapsan?» deb qarab turibdi.",
+    "Telefonim «Xotira to‘ldi» dedi. Men undan kecha nimaga oshxonaga kirganimni so‘radim. Uni ham eslolmadi.",
+)
+VERSE = re.compile(r"\b(?:she'?r(?:ni|lar|cha|dan)?|sh[e']rcha|to'rtlik|tortlik|nazm)\b")
+VERSE_REQUEST = re.compile(r"\b(?:yoz\w*|ayt\w*|tuz\w*|bit\w*|ber\w*|kerak|qil\w*|to'qi\w*)\b")
+# Offline verses are original text. Only a short, validated topic is kept in this chat's RAM.
+VERSE_LINES = {
+    "quyosh": (
+        "Quyosh derazamni chertdi ohista,\nKo‘zimga bir hovuch nur sochdi asta.\nHovlida bobomning eski tuti ham\nYashil kaftlarini ochdi birpasda.",
+        "Hali uyqudaligida butun mahalla,\nQuyosh mo‘rimizga qo‘nibdi avval.\nSo‘ng oltin ip tortib ariq ustidan,\nSuvga kashta tikib ketibdi jadal.",
+        "Shomda quyosh tog‘ga suyanib toldi,\nUfqda bir parcha cho‘g‘ yonib qoldi.\nKun bo‘yi u sochgan iliq nurlarni\nOnam tandirdagi nonga joyladi.",
+    ),
+    "oy": (
+        "Oy suzadi hovuzda jim,\nQo‘l uzatsam, titrar mayin.\nSuv tinchisa, yana kulib,\nMenga boqar kumush gardish.",
+        "Oy chiqdi, tun kiydi kumush ro‘molini,\nYulduzlar tingladi shamolning sozin.\nDerazam yonida bitta oq chechak\nTonggacha yashirdi tunning sirini.",
+    ),
+    "ona": (
+        "Uzoq yo‘l yuraman, uyga qaytaman,\nEshik ochilmasdan ovoz kutaman.\n«Bolam» deb bir og‘iz aytsangiz, ona,\nYelkamdan tushadi bir dunyo charchoq.",
+        "Ona, kaftingizda tandirning isi,\nKo‘zingizda qolgan bolalik fasli.\nDunyoning eng olis chetida ham men\nEshitib turaman allangiz sasini.",
+    ),
+    "bahor": (
+        "Bahor kirib keldi loyli etikda,\nIzidan boychechak chiqdi yo‘lakda.\nQaldirg‘ochlar eski uyini topdi,\nBir olam quvonch bor mitti yurakda.",
+        "Bahor yomg‘iridan so‘nggi bir tomchi\nNovdaning uchida turibdi kulib.\nTagida bir maysa boshini tutar,\nGo‘yo osmon tushar kaftiga qo‘nib.",
+    ),
+    "do'stlik": (
+        "Do‘stlik — yarim nonni teng bo‘lib yeyish,\nEng og‘ir kuningda «men borman» deyish.\nBa’zida bir og‘iz so‘z ham ortiqcha,\nKifoya yonma-yon jim o‘tirish.",
+        "Do‘stim, yo‘l uzoq deb qo‘rqmayman sira,\nYoningda bir zumda kech kirar yana.\nYo‘llar ham qisqarar, yuk ham yengillar,\nIkki kishi tutsa bir yukni birga.",
+    ),
+}
+
+
+def creative_turn(text, chat):
+    _, s = informal_body(text)
+    follow = s in {
+        "yana",
+        "yana bitta",
+        "yana bittasi",
+        "boshqasini",
+        "boshqacha",
+        "davom et",
+        "yana yoz",
+        "yana ayt",
+        "yana birini ayt",
+    }
+    if (chat.topic == "joke" and follow) or re.fullmatch(
+        r"(?:(?:menga|bir|bitta|yana|iltimos|birorta|qani|biror|juda|eng) )*"
+        r"(?:(?:tekta[kq]|tentak|kulgili|qiziq|g'alati|galati|antiqa|kulguli|hazil) (?:gap|narsa|latifa)|hazil|latifa|anekdot)"
+        r"(?: (?:ayt\w*|qil\w*|ber\w*|yoz\w*|kerak|chi|iltimos|top\w*))? *"
+        r"(?:(?:ber\w*|chi|iltimos) *)?",
+        s,
+    ):
+        return Turn(choose_fresh(JOKES, chat), "joke")
+    poem = bool(VERSE.search(s))
+    subject = ""
+    if chat.topic == "verse" and follow:
+        subject = chat.verse_subject
+    elif poem and (VERSE_REQUEST.search(s) or re.search(r"\bhaqida\b", s)):
+        # Accept both "quyosh haqida she'r" and "she'r yozib ber quyosh haqida".
+        rest = VERSE.sub(" ", s)
+        rest = re.sub(
+            r"\b(?:menga|men|uchun|iltimos|bitta|bir|yana|chiroyli|qisqa|uzun|haqida(?:gi)?|tog'risida|to'g'risida|ta|qator\w*|misra\w*|band\w*|to'rt|ham|yaxshi|zo'r|\d+)\b",
+            " ",
+            rest,
+        )
+        subject = " ".join(VERSE_REQUEST.sub(" ", rest).split())
+    elif (
+        chat.topic == "verse_subject"
+        and not HELLO.match(normalize(text))
+        and not CHECK.fullmatch(s)
+        and not simple_chat(text)
+        and "?" not in text
+        and len(s.split()) <= 4
+    ) or (chat.topic == "verse" and re.fullmatch(r"[\w' ]{1,50} haqida(?: ham)?", s)):
+        subject = re.sub(r" haqida(?: ham)?$", "", s)
+    elif s in {"sher", "she'r", "she'r kerak", "sher kerak"}:
+        return Turn("She’rni qaysi mavzuda yozay?", "verse_subject")
+    else:
+        return Turn()
+    if not subject:
+        return Turn("Qaysi mavzuda she’r yozay?", "verse_subject")
+    if len(subject) > 48 or not re.fullmatch(
+        r"[^\W\d_']+(?:'[^\W\d_]+)*(?: [^\W\d_']+(?:'[^\W\d_]+)*){0,3}", subject
+    ):
+        return Turn()
+    subject = {"dostlik": "do'stlik", "onam": "ona", "quyoshim": "quyosh"}.get(subject, subject)
+    chat.verse_subject = subject
+    title = subject.capitalize().replace("'", "‘")
+    versions = VERSE_LINES.get(
+        subject,
+        (
+            f"{title} haqida so‘z ochdim bugun,\nBir satr yozdim-u, jim qoldim uzoq.\nKo‘nglimga sig‘adi shuncha xotira,\nQog‘ozga sig‘madi bittasi biroq.",
+            f"{title} — bir so‘z, ortida olam,\nUnutilgan yo‘llar, tanish bir ohang.\nKo‘zlarimni yumsam, olis yillardan\nQaytib kelar yana ming bitta rang.",
+        ),
+    )
+    if re.search(r"\b(?:uzun|8|sakkiz|ikki band)\b", s):
+        return Turn("\n\n".join(versions[:2]), "verse")
+    return Turn(choose_fresh(versions, chat), "verse")
+
+
+def social_turn(text, chat):
+    _, s = informal_body(text)
+    if re.fullmatch(
+        r"(?:sen |siz )?(?:yomon|yaramas|sho'x|shox|tentak|tekta[kq]) (?:bola|bolasan|bola ekansan|ekansan)",
+        s,
+    ):
+        return Turn(
+            choose_fresh(
+                (
+                    "Hazillashyapsizmi yoki biror gapim sizga yoqmadimi?",
+                    "Biror gapim og‘ir botdimi?",
+                    "Qaysi gapimni nazarda tutdingiz?",
+                ),
+                chat,
+            ),
+            "teasing",
+        )
+    if s in {
+        "nima haqida",
+        "nimani aytyapsan",
+        "nimani nazarda tutding",
+        "nimani nazarda tutdingiz",
+        "nima haqda",
+        "nima to'g'risida",
+    }:
+        if chat.topic == "teasing":
+            return Turn("Hozirgina aytgan gapingiz haqida. Hazil bo‘lsa, tushundim!", "chat")
+        if chat.topic == "how":
+            return Turn("Sizning ahvolingizni so‘ragandim. Kuningiz qanday o‘tyapti?", "how")
+        if chat.topic in {"verse", "verse_subject"}:
+            return Turn(
+                "She’r mavzusini nazarda tutdim. Masalan, bahor, quyosh yoki do‘stlik haqida yozishim mumkin.",
+                "verse_subject",
+            )
+        if chat.topic == "joke":
+            return Turn("Hozirgi hazilni aytyapman. Yana bittasini aytaymi?", "joke")
+        return Turn("Qiziqishingizga qarab suhbatlashamiz. Bugun sizni nima quvontirdi?", "listen")
+    if re.fullmatch(
+        r"(?:yaxshi(?:man)?|zo'r|zor|yomonmas|joyida|durust)(?: hozircha| o'zingchi| sizchi| o'zingizchi| o'zingiz| o'zing)?",
+        s,
+    ):
+        return Turn(
+            choose_fresh(
+                (
+                    "Xursandman! Bugun kuningiz qanday o‘tdi?",
+                    "Yaxshi ekan! Nima yangiliklar bor?",
+                    "Zo‘r, shunday davom etsin!",
+                ),
+                chat,
+            ),
+            "chat",
+        )
+    if s in {
+        "gaplashamizmi",
+        "gaplashaylik",
+        "zerikdim",
+        "nima haqida gaplashamiz",
+        "menga gapir",
+        "gap ayt",
+    }:
+        return Turn(
+            choose_fresh(
+                (
+                    "Bir savol. Hozir istagan joyingizga bora olsangiz, qayerga ketardingiz?",
+                    "Oxirgi marta qaysi filmni ko‘rib rosa kuldingiz?",
+                    "Bolaligingizdagi eng esda qolgan o‘yin qaysi?",
+                ),
+                chat,
+            ),
+            "listen",
+        )
+    return creative_turn(text, chat)
 
 
 def local_turn(text, name, previous, files, model_context=False):
@@ -596,7 +780,10 @@ def variation(topic, text, previous, answer):
     elif words in {"mayli", "ha", "yaxshi", "xo'p", "hop", "ok", "yo'q"}:
         variants = ["Xo‘p.", "Tushunarli.", "Mayli."]
     elif topic == "clarify":
-        variants = ["Aynan qaysi qismi haqida gaplashamiz?", "Bir misol bilan ayta olasizmi?"]
+        variants = [
+            "Xato tushunibman, uzr. Gapni boshqacharoq ayta olasizmi?",
+            "Hozir bu so‘rovni bajara olmadim.",
+        ]
     elif answer.startswith("Hozir javobni tekshira"):
         variants = ["Hozir javob olishda uzilish bo‘lyapti.", "Birozdan keyin qayta yozib ko‘rasizmi?"]
     if answer in previous or repeated(answer, previous):

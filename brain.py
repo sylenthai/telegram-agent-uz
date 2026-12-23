@@ -139,6 +139,9 @@ def response_guide(text):
 
 def generic_reply(answer):
     return " ".join(re.findall(r"\w+", answer.casefold())) in {
+        "shu haqda yana bir oz aytib berasizmi",
+        "bu savolga aniq javobim yo q taxmin qilib sizni adashtirmay",
+        "aynan qaysi qismi haqida gaplashamiz",
         "tushundim qanday yordam kerak",
         "nima qilay",
         "qaysi joyini ko rib beray",
