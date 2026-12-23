@@ -992,3 +992,83 @@ class Reliability(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(list(self.memory.entries(84, full=True))[0][2], "Bahor haqida yoz.")
         await self.a.handle(msg(3, "Rozi emasman", uid=84))
         self.assertIn(84, self.a.full)
+
+    def railway_agent(self):
+        self.client.iter_download = Mock()
+        return agent.Agent(
+            self.client, self.prefs.copy(), True, flash.Gemini("dummy"), self.state, self.memory
+        )
+
+    async def test_gemini_chats_no_fallback_on_empty_blocked_or_generic_output(self):
+        a = self.railway_agent()
+        with (
+            patch.object(a, "model_call", new_callable=AsyncMock) as model,
+            patch("agent.asyncio.sleep", new=AsyncMock()),
+        ):
+            for i, reply in enumerate(
+                ["", "Tushundim. Qanday yordam kerak?", "Tashqi AI bilan ishlashga rozimisiz?", "😃"], 1
+            ):
+                model.return_value = reply
+                await a.handle(msg(i, "Quyosh haqida she’r yoz"))
+                self.client.send_message.assert_not_called()
+            self.assertGreaterEqual(model.await_count, 4)
+            model.return_value = ""
+            await a.handle(msg(6, "Oxirgi uchta xabarni tahlil qil"))
+            self.client.send_message.assert_not_called()
+            model.return_value = "Tong otganda olam nurga to‘ldi."
+            await a.handle(msg(7, "Bahor haqida yoz"))
+            self.client.send_message.assert_awaited_once()
+            self.assertEqual(self.client.send_message.call_args.args[1], model.return_value)
+
+    async def test_gemini_conversation_starts_with_actual_text_and_keeps_history_private(self):
+        a = self.railway_agent()
+        with (
+            patch.object(a, "model_call", new_callable=AsyncMock) as model,
+            patch("agent.asyncio.sleep", new=AsyncMock()),
+        ):
+            model.return_value = "Salom, ishlaring qanday?"
+            await a.handle(msg(1, "Salom"))
+            self.assertEqual(model.call_args.args[:3], (42, "Salom", []))
+            model.return_value = "Hi, Ali!"
+            await a.handle(msg(2, "Mening ismim Ali"))
+            self.assertEqual(model.call_args.args[1], "Mening ismim Ali")
+            self.assertEqual(self.client.send_message.call_args.args[1], model.return_value)
+            model.return_value = "Yig‘indi to‘rtga teng."
+            await a.handle(msg(3, "2 + 2"))
+            self.assertEqual(model.call_args.args[1], "2 + 2")
+            self.assertEqual(self.client.send_message.call_args.args[1], model.return_value)
+            self.assertEqual(model.await_count, 3)
+            model.return_value = "Tong shamoli mayin esadi."
+            ev = msg(4, "Shu chatda tashqi AI bilan suhbatlashishga roziman. Bahor haqida yoz", uid=71)
+            ev.get_sender.return_value.contact = False
+            await a.handle(ev)
+            self.assertEqual(model.call_args.args[:3], (71, "Bahor haqida yoz", []))
+            self.assertEqual(self.client.send_message.call_args.args[:2], (71, model.return_value))
+            await a.handle(msg(5, "AIni o‘chir", uid=71))
+            await a.handle(msg(6, "Salom", uid=71))
+            self.assertEqual(model.await_count, 4)
+            self.assertEqual(self.client.send_message.await_count, 5)
+
+    async def test_gemini_no_unsolicited_reply_or_upload_without_chat_permission(self):
+        a = self.railway_agent()
+        with patch.object(a, "model_call", new_callable=AsyncMock) as model:
+            for uid, known in [(75, True), (76, False)]:
+                for i, text in enumerate(
+                    ["Salom", "Quyosh haqida she’r yoz", "Rahmat", "2 + 2", "Ha"], 1
+                ):
+                    e = msg(i, text, uid=uid)
+                    e.get_sender.return_value.contact = known
+                    await a.handle(e)
+                await a.handle(msg(6, "Tahlil qil", uid=uid, photo=True, media=Obj()))
+                self.assertFalse(list(self.memory.entries(uid, full=True)))
+                self.assertNotIn(uid, a.pending)
+                self.assertNotIn(uid, a.chats)
+            self.client.iter_download.assert_not_called()
+            model.assert_not_called()
+            self.client.send_message.assert_not_called()
+            await a.handle(msg(7, "/help", uid=75))
+            self.client.send_message.assert_awaited_once()
+            model.return_value = "Bugun havo haqida so‘rayapsizmi?"
+            await a.handle(msg(8, "Ha. Bugun qanday kun?", uid=75, reply_to_msg_id=555))
+            model.assert_awaited_once()
+            self.assertEqual(model.call_args.args[:3], (75, "Bugun qanday kun?", []))

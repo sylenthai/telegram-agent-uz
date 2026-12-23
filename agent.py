@@ -163,6 +163,8 @@ class Agent:
             prefs = {}
         prefs["owner_id"] = client.me_id
         self.model = model or local_ai
+        # Railway conversations use only Gemini. The offline Windows client keeps its own behavior.
+        self.gemini_contacts = isinstance(model, flash.Gemini)
         self.notice = flash.NOTICE if model else NOTICE
         self.mode = "flash" if model else "notice"
         # Keep choices for the same external-AI scope. Legacy provider-only opt-ins are not reused.
@@ -454,6 +456,8 @@ class Agent:
                         answer = await self.model_call(uid, text, history, tone_for(""), payload)
                 except TimeoutError:
                     answer = ""
+                if not answer and self.gemini_contacts and not owner:
+                    return ""
                 if not answer:
                     answer = await asyncio.to_thread(media.local_summary, payload, text)
                 return (
@@ -969,6 +973,14 @@ class Agent:
 
     async def respond(self, uid, text, history, tone, chat):
         count = recent_request(text)
+        if (
+            count is not None
+            and self.gemini_contacts
+            and uid != self.client.me_id
+            and (not history or not 1 <= count <= 100)
+        ):
+            tone += " Faqat mavjud tarixdan foydalaning. Bir so‘rovda eng ko‘pi 100 ta oldingi xabar ko‘rib chiqiladi. Tarix bo‘sh bo‘lsa, eski xabarlarni ko‘rmayotganingizni ayting."
+            count = None
         if count is not None:
             if not 1 <= count <= 100:
                 return "Bir safar 1 dan 100 tagacha xabarni tahlil qila olaman."
@@ -1013,7 +1025,7 @@ class Agent:
             pass
         if generic_reply(answer):
             answer = ""
-        if not answer and count and history:
+        if not answer and count and history and (not self.gemini_contacts or uid == self.client.me_id):
             return local_review([(m["role"] == "assistant", m["content"]) for m in history], count)
         return answer
 
@@ -1250,8 +1262,14 @@ class Agent:
             # Only the actual request is relayed, never the consent or earlier private messages.
             text = question
             cmd = ""
+        controls = {"accept", "/help", "/tarix", "/off", "/memory", "/forget", "/keep"}
+        if self.gemini_contacts and uid not in self.ai and cmd not in controls - {"accept"}:
+            # No solicitation, read receipt, conversational fallback or collection of pending text.
+            self.pending.pop(uid, None)
+            self.pending_ids.pop(uid, None)
+            return
         if (
-            cmd not in ("accept", "/help", "/tarix", "/off", "/memory", "/forget", "/keep")
+            cmd not in controls
             and text
             and not text.startswith("/")
             and not event.media
@@ -1378,6 +1396,7 @@ class Agent:
             if (
                 plain
                 and self.cloud
+                and not self.gemini_contacts
                 and not text.startswith("/")
                 and time.monotonic() - chat.reacted >= 90
             )
@@ -1438,6 +1457,10 @@ class Agent:
             answer = identity
         elif SECRET.search(text) or media.PRIVATE.search(text) or len(text) > 24000:
             answer = SAFE
+        elif self.gemini_contacts and (
+            source.fwd_from or any(getattr(source, k, None) for k in ("voice", "sticker", "video"))
+        ):
+            return
         elif getattr(source, "voice", None):
             answer = "Ovozli xabarni tinglay olmayman. Qisqacha yozib yuborasizmi?"
         elif getattr(source, "sticker", None):
@@ -1488,8 +1511,12 @@ class Agent:
                     "disabled",
                     "stop",
                 )
+                if self.gemini_contacts and not plain:
+                    return
                 if plain and local_memory:
-                    answer = self.remember_choice(uid, chat, text)
+                    choice = self.remember_choice(uid, chat, text)
+                    if not self.gemini_contacts:
+                        answer = choice
                 if (
                     plain
                     and not ai_on
@@ -1517,7 +1544,7 @@ class Agent:
                 if not answer and turn.answer and not (ai_on and plain):
                     answer, topic = turn.answer, turn.topic
                 if not answer:
-                    if ai_on and plain and (exact := calculate(text)):
+                    if ai_on and plain and not self.gemini_contacts and (exact := calculate(text)):
                         answer = exact
                         topic = "answer"
                         remember = True
@@ -1577,6 +1604,8 @@ class Agent:
                             bool(answer) and not restricted(answer) and not media.PRIVATE.search(answer)
                         )
                         topic = turn.topic or "answer"
+                    if self.gemini_contacts and not answer:
+                        return
                     if not answer and ai_on and plain:
                         local = social_turn(text, chat)
                         if not local.answer:
@@ -1606,8 +1635,11 @@ class Agent:
                                     answer = "Hozir bu savolga ishonchli javob bera olmayman."
                                 else:
                                     answer = "Gapingizni to‘liq tushunmadim. Nimani nazarda tutdingiz?"
+        if self.gemini_contacts and not offer and (not answer or permission_prompt(answer)):
+            return
         if (
-            not offer
+            not self.gemini_contacts
+            and not offer
             and not remember
             and not cmd.startswith("/")
             and not identity
@@ -1631,7 +1663,11 @@ class Agent:
         if outgoing(answer) != answer:
             remember = False
             answer = PRIVATE
-        answer = natural(answer, text if not attachment else "") or "Nimani nazarda tutdingiz?"
+        answer = natural(answer, text if not attachment else "")
+        if not answer:
+            if self.gemini_contacts:
+                return
+            answer = "Nimani nazarda tutdingiz?"
         if self.limited(uid) or self.newest.get(uid) != event.id:
             return
         peer = await event.get_input_chat()
