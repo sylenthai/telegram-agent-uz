@@ -7,7 +7,7 @@ from difflib import SequenceMatcher
 import time
 import unicodedata
 
-from brain import basic, simple_chat
+from brain import basic, simple_chat, generic_reply
 from privacy import OWNER
 
 HELLO = re.compile(r"^(?:salom+|ass?alom(?:u|a)? ?(?:alaykum|aleykum|alekom|alekum)|salomaleykum)\b")
@@ -119,10 +119,133 @@ class Chat:
         self.touched = time.monotonic()
 
 
+ADDRESS_WORD = r"(?:do'?st(?:im)?|og'?ayni|aka|opa|ustoz|birodar|yordamchi|agent|bro|jo'?ra)"
+THANKS = re.compile(r"\b(?:ra[hx]ma[ty]+|raxmat|ra[hx]matlar)\b")
+
+
+def informal_body(text):
+    """Normalize a few informal forms only for matching, never rewrite model input."""
+    body = normalize(text)
+    body = THANKS.sub("rahmat", body)
+    body = re.sub(r"^(" + ADDRESS_WORD + r"\s+)+", "", body)
+    greet = HELLO.match(body)
+    if greet:
+        body = body[greet.end() :].strip()
+    body = re.sub(r"^" + ADDRESS_WORD + r"(?:\s+|$)", "", body)
+    body = re.sub(r"\s+" + ADDRESS_WORD + r"$", "", body)
+    return bool(greet), body.strip()
+
+
+def recent_request(text):
+    match = re.fullmatch(
+        r"(?:(?:agent|yordamchi|iltimos|menga|shu chatdagi|bizning|bizni) )*"
+        r"(?:oxirgi|so'nggi|songgi|oldingi|keyingi) (?:(\d{1,3}|o'n|on|besh|uch|yigirma) *(?:ta )?)?"
+        r"(?:[hx]abar|yozishma|gap|suhbat)(?:lar)?(?:imiz|im)?(?:ni)? "
+        r"(?:batafsil |to'liq |qisqacha )?(?:ta[hx]lil qil(?:ing|ib)?|ta[hx]lilla(?:ng)?|"
+        r"xulosa qil(?:ing|ib)?|umumlashtir(?:ing|ib)?|ko'rib chiq(?:ing|ib)?|sarhisob qil(?:ing|ib)?)"
+        r"(?: ber(?:ing)?| chi| iltimos)?",
+        normalize(text),
+    )
+    if not match:
+        return None
+    value = match[1] or "10"
+    return (
+        int(value)
+        if value.isdecimal()
+        else {"o'n": 10, "on": 10, "besh": 5, "uch": 3, "yigirma": 20}[value]
+    )
+
+
+def short_context(body, limit):
+    if len(body) <= limit:
+        return body
+    marker = "\n[…]\n"
+    n = (limit - len(marker)) // 2
+    return body[:n] + marker + body[-n:]
+
+
+def recent_history(entries, count, budget=64000):
+    """Count individual messages rather than whole question/answer pairs, newest first."""
+    history = []
+    for mid, rid, ask, reply in entries:
+        for role, body in (("assistant", reply), ("user", ask)):
+            if body:
+                history.append(dict(role=role, content=body))
+                if len(history) == count:
+                    break
+        if len(history) == count:
+            break
+    history.reverse()
+    if history and sum(len(m["content"]) for m in history) > budget:
+        for m in history:
+            m["content"] = short_context(m["content"], budget // len(history))
+    return history
+
+
+def local_review(messages, count):
+    """A local summary without quoting private history or sending it to an API."""
+    if not messages:
+        return "Shu suhbatdan avvalgi matnlarni topa olmadim. Tahlil uchun kerakli qismini shu yerga yozing."
+    incoming = [s for out, s in messages if not out]
+    outgoing = [s for out, s in messages if out]
+    repeated_count = len(outgoing) - len({normalize(s) for s in outgoing})
+    greeting = meeting = thanks = questions = frustrated = 0
+    for s in incoming:
+        hello, body = informal_body(s)
+        greeting += int(hello or bool(CHECK.fullmatch(body)))
+        thanks += int("rahmat" in body)
+        meeting += int(bool(re.search(r"\b(?:uchrash|ko'rishamiz|majlis|yig'ilish)", body)))
+        questions += int(
+            "?" in s
+            or bool(
+                re.search(r"\b(?:nega|qanday|qachon|qayerda|nima|kim|qancha|tahlil|tushuntir)\b", body)
+            )
+        )
+        frustrated += int(
+            bool(re.search(r"\b(?:xato|noto'g'ri|tushunmading|o'qimading|iflos|takrorla\w*)\b", body))
+        )
+    n = len(messages)
+    opening = (
+        f"Oxirgi {n} ta xabarni ko‘rdim."
+        if n == count
+        else f"So‘ralgan {count} ta xabardan {n} ta mos matn topdim."
+    )
+    report = [
+        opening,
+        f"Siz {len(incoming)} ta xabar yozgansiz, bu tomondan esa {len(outgoing)} ta javob kelgan.",
+    ]
+    if greeting:
+        report.append(f"Siz {greeting} marta salomlashgansiz yoki hol so‘ragansiz.")
+    if thanks:
+        report.append("Suhbatda minnatdorchilik ham bildirgansiz.")
+    if meeting:
+        report.append(
+            "Uchrashuv masalasi ko‘tarilgan. Vaqt va joy ikkala tomonga ham mosligini aniqlash kerak."
+        )
+    if questions:
+        report.append(f"Savol yoki topshiriq bor xabarlar soni {questions} ta.")
+    if repeated_count or any(generic_reply(s) for s in outgoing):
+        report.append(
+            f"Javoblar {repeated_count} marta takrorlangan."
+            if repeated_count
+            else "Javoblar orasida umumiy ibora bor."
+        )
+        report.append(
+            "Hol so‘ralganda yana yordam taklif qilish suhbatni uzib qo‘yadi."
+            if greeting
+            else "Bir xil javobni qaytarish o‘rniga oxirgi gapning mazmuniga javob berish kerak."
+        )
+    if frustrated:
+        report.append(
+            "Xabarlardan birida norozilik seziladi. Javobdagi xatoni aniq tuzatish foydali bo‘ladi."
+        )
+    if not any((greeting, thanks, meeting, questions, repeated_count, frustrated)):
+        report.append("Bu matnlarda aniq savol yoki uchrashuv taklifini ajrata olmadim.")
+    return " ".join(report)
+
+
 def local_turn(text, name, previous, files, model_context=False):
-    s = normalize(text)
-    greet = HELLO.match(s)
-    body = s[greet.end() :].strip() if greet else s
+    greet, body = informal_body(text)
     title = ", " + name if name else ""
     hello = "Va alaykum assalom" + title + "! " if greet else ""
     if greet:
@@ -137,9 +260,28 @@ def local_turn(text, name, previous, files, model_context=False):
             if body.split()[0] not in {"nima", "nega", "qachon", "qayerda", "kim"}:
                 body = body.partition(" ")[2]
     if greet and not body:
+        if re.search(r"\bdo'?st(?:im)?\b", normalize(text)):
+            return Turn("Salom, do‘stim! Ishlar qalay?", "how")
         return Turn(hello.strip(), "greeting")
+    if re.fullmatch(
+        r"(?:hech (?:qanday|nima|narsa)(?: kerak emas)?|kerak emas|hechqanday|hechnima|shunchaki|mayli qo'y|bo'ldi rahmat)",
+        body,
+    ):
+        return Turn("Mayli, bemalol. Kuningiz yaxshi o‘tsin!", "closing")
+    if re.fullmatch(
+        r"(?:(?:sen|siz|juda) )*(?:iflos|ahmoq|tentak|befahm|yomon|foydasiz|befoyda|tushunarsiz) (?:ekansan|ekansiz|ekan|san|siz)",
+        body,
+    ):
+        return Turn(
+            "Gapingizni yaxshi tushunmay, noo‘rin javob bergan bo‘lsam, uzr. Qaysi joyini noto‘g‘ri tushundim?",
+            "repair",
+        )
+    if re.fullmatch(
+        r"(?:yaxshi(?:man)?|zo'r|zor|a'lo) (?:katta )?rahmat|rahmat (?:yaxshi(?:man)?|zo'r|zor)", body
+    ):
+        return Turn("Yaxshi ekan, xursandman! Bugun nimalar bilan bandsiz?", "greeting")
     if CHECK.fullmatch(body):
-        return Turn(hello + "Rahmat, o‘zingiz qalaysiz?", "how")
+        return Turn(hello + "Yaxshi, rahmat! O‘zingiz qalaysiz?", "how")
     if previous == "how" and body in {
         "yaxshi",
         "yaxshiman",
@@ -320,6 +462,14 @@ def keywords(text):
 
 def select_history(entries, question, quoted=None, *, budget=24000):
     """Search all eligible messages. Keep related older exchanges even on long threads."""
+    count = recent_request(question)
+    if count and count <= 100:
+        try:
+            return recent_history(entries, count, budget)
+        finally:
+            # The SQLite generator must be closed in its worker thread after early exit.
+            if hasattr(entries, "close"):
+                entries.close()
     keys = keywords(question)
     recall_start = bool(
         re.search(r"\b(?:birinchi|dastlab|boshida|avvaliga|ilk)\b", normalize(question))
@@ -329,6 +479,9 @@ def select_history(entries, question, quoted=None, *, budget=24000):
     direct = first = owner = None
     remaining = budget
     for i, (mid, rid, ask, reply) in enumerate(entries):
+        if len(ask) + len(reply) + 16 > budget:
+            ask = short_context(ask, max(12, budget // 3))
+            reply = short_context(reply, max(12, budget - len(ask) - 64))
         entry = (mid, rid, ask, reply)
         if owner is None and not ask and reply.startswith("[Egasi yozgan] "):
             owner = entry
@@ -442,10 +595,8 @@ def variation(topic, text, previous, answer):
         variants = ["Arzimaydi!", "Bemalol!", "Doim yordam beraman."]
     elif words in {"mayli", "ha", "yaxshi", "xo'p", "hop", "ok", "yo'q"}:
         variants = ["Xo‘p.", "Tushunarli.", "Mayli."]
-    elif answer == "Buni aniq bilmayman.":
-        variants = ["Aniq javobim yo‘q.", "Adashtirib qo‘ymay, buni bilmayman."]
-    elif answer == "Tushundim. Qanday yordam kerak?":
-        variants = ["Nima qilay?", "Qaysi joyini ko‘rib beray?"]
+    elif topic == "clarify":
+        variants = ["Aynan qaysi qismi haqida gaplashamiz?", "Bir misol bilan ayta olasizmi?"]
     elif answer.startswith("Hozir javobni tekshira"):
         variants = ["Hozir javob olishda uzilish bo‘lyapti.", "Birozdan keyin qayta yozib ko‘rasizmi?"]
     if answer in previous or repeated(answer, previous):

@@ -757,3 +757,123 @@ class Reliability(unittest.IsolatedAsyncioTestCase):
         await self.a.handle(msg(5, "Avtojavobni to‘xtat", uid=61))
         self.assertNotIn(61, self.a.ai)
         self.assertFalse(list(self.memory.entries(61, full=True)))
+
+    async def test_casual_uzbek_with_typing_errors(self):
+        phrases = [
+            ("SALOM", "alaykum"),
+            ("QANDESAN DOST", "qalaysiz"),
+            ("SALOM DOSTIM", "do‘stim"),
+            ("SALOM AGENT QANDAYSAN", "qalaysiz"),
+            ("YAXSHI RAHMAYT", "xursandman"),
+            ("IFLOS EKANSAN", "uzr"),
+            ("HECH QANDAY", "Mayli"),
+        ]
+        for index, (message, expected) in enumerate(phrases, 1):
+            await self.a.handle(msg(index, message, uid=66))
+            answer = self.client.send_message.call_args.args[1]
+            self.assertIn(expected, answer)
+            self.assertFalse(agent.generic_reply(answer))
+        self.model.assert_not_called()
+
+    async def test_unapproved_chat_analysis_stays_local(self):
+        async def recent(peer, limit, offset_id):
+            self.assertEqual((peer, limit, offset_id), (66, 10, 50))
+            for i, body in enumerate(
+                ["SALOM", "QANDESAN DOST", "YAXSHI RAHMAYT", "SALOM DOSTIM", "Nega?"]
+            ):
+                yield msg(49 - i * 2, "Tushundim. Qanday yordam kerak?", uid=66, out=True)
+                yield msg(48 - i * 2, body, uid=66)
+
+        self.client.iter_messages = recent
+        await self.a.handle(msg(50, "AGENT OXIRGI 10 TA HABARNI TAHLIL QIL", uid=66))
+        reply = self.client.send_message.call_args.args[1]
+        self.assertIn("10 ta", reply)
+        self.assertIn("4 marta takrorlangan", reply)
+        self.assertIn("salomlash", reply)
+        self.model.assert_not_called()
+        self.assertFalse(list(self.memory.entries(66, full=True)))
+
+    async def test_local_review_cannot_cross_chats_or_erasure(self):
+        async def recent(*args, **kw):
+            yield msg(10, "Nega?", uid=99)
+            yield msg(9, "Salom", uid=66, fwd_from=True)
+            yield msg(8, "Salom", uid=66, noforwards=True)
+            yield msg(7, "Salom", uid=66)
+            yield msg(6, "/forget", uid=66)
+            yield msg(5, "Nega?", uid=66)
+
+        self.client.iter_messages = Mock(side_effect=recent)
+        await self.a.handle(msg(11, "Oxirgi 10 ta xabarni tahlil qilib ber", uid=66))
+        self.assertIn("1 ta mos", self.client.send_message.call_args.args[1])
+        await self.a.handle(msg(12, "Xotirani tozala", uid=66))
+        await self.a.handle(msg(13, "Oxirgi 10 ta xabarni tahlil qil", uid=66))
+        self.client.iter_messages.assert_called_once()
+        self.model.assert_not_called()
+
+    async def test_counted_review_uses_exact_last_messages_both_chats(self):
+        for uid in [42, 9]:
+            for i in range(1, 10):
+                self.memory.append(uid, i * 2, i * 2 + 1, f"Xabar {i}", f"Javob {i}", full=True)
+            await self.a.handle(msg(21, "AGENT OXIRGI 10 TA HABARNI TAHLIL QIL", uid=uid, out=uid == 9))
+            history = self.model.call_args.args[1]
+            self.assertEqual(len(history), 10)
+            self.assertEqual(history[0]["content"], "Xabar 5")
+            self.assertEqual(history[-1]["content"], "Javob 9")
+            self.assertIn("10 ta oldingi", self.model.call_args.args[2])
+
+    async def test_entire_long_answer_delivered_and_recalled(self):
+        answer = (
+            "Birinchi mavzu. Juda muhim izoh va aniq misol. " * 80 + "\n\n"
+        ) * 3 + "Oxirgi xulosa."
+        response = {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": answer}]}}]}
+        self.a.model = flash.Gemini("dummy")
+        ids = iter(range(12, 30))
+        self.client.send_message.side_effect = lambda *args, **kwargs: Obj(id=next(ids))
+        with (
+            patch.object(flash, "request", return_value=response) as req,
+            patch("agent.asyncio.sleep", new=AsyncMock()),
+        ):
+            await self.a.handle(msg(10, "Menga batafsil insho yoz", uid=9, out=True))
+        parts = [c.args[1] for c in self.client.send_message.call_args_list]
+        self.assertGreater(len(parts), 2)
+        self.assertEqual("".join(parts), answer)
+        self.assertTrue(all(len(p.encode("utf-16-le")) <= 8000 for p in parts))
+        self.assertEqual(len(list(self.memory.entries(9, full=True))), 1)
+        self.assertEqual(next(self.memory.entries(9, full=True))[-1], answer)
+        self.assertTrue(all(self.memory.is_owner_reply(i) for i in range(12, 12 + len(parts))))
+        self.assertEqual(req.call_args.args[2]["generationConfig"]["maxOutputTokens"], 65536)
+        req.assert_called_once()
+
+    def test_split_unicode_and_read_large_turn(self):
+        text = ("🌍" * 2800) + " a\n\n" + ("s" * 8300)
+        pieces = list(agent.telegram_parts(text))
+        self.assertEqual("".join(pieces), text)
+        self.assertTrue(all(len(p.encode("utf-16-le")) <= 8000 for p in pieces))
+        history = agent.select_history(
+            [(1, 2, "Yordam kerak", "Boshi" + "x" * 90000 + "Oxiri")], "Nega?", budget=64000
+        )
+        self.assertTrue(history[-1]["content"].startswith("Boshi"))
+        self.assertTrue(history[-1]["content"].endswith("Oxiri"))
+
+    async def test_generic_answer_is_retried(self):
+        self.model.side_effect = ["Tushundim. Qanday yordam kerak?", "Yaxshi, rahmat! Ishlar qalay?"]
+        await self.a.handle(msg(1, "QANDESAN DOST"))
+        self.assertEqual(self.model.call_count, 2)
+        self.assertIn("Ishlar qalay", self.client.send_message.call_args.args[1])
+
+    def test_gemini_service_busy_then_success(self):
+        ok = {
+            "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "Javob tayyor."}]}}]
+        }
+        with (
+            patch.object(
+                flash,
+                "request",
+                side_effect=[flash.ServiceError("HTTP 503"), flash.ServiceError("HTTP 503"), ok],
+            ) as request,
+            patch("flash.time.sleep") as sleep,
+            patch("builtins.print"),
+        ):
+            self.assertEqual(flash.Gemini("dummy")("Savol", [], ""), "Javob tayyor.")
+            self.assertEqual(request.call_count, 3)
+            self.assertGreater(sleep.call_args_list[1].args[0], sleep.call_args_list[0].args[0])

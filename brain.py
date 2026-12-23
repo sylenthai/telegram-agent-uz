@@ -63,7 +63,10 @@ Zarur ma’lumot yetishmasa faqat bitta aniq savol bering. Rozilik so‘ramang v
 Salomlashishsa, qisqa alik oling. Ismni va suhbatdosh murojaat qilgan ismni takrorlamang.
 Akkaunt egasining ahvolini so‘rashsa, uning o‘rniga gapirmang. Samimiy alik oling.
 Savol aniq bo‘lsa kirish so‘zisiz javob bering. Vazifa berilganda nimalar qila olishingizni sanamay, uni bajaring. Gapning hamma qismlarini o‘qing. Bir nechta savol bo‘lsa, ularning har biriga tartib bilan javob bering.
-Mazmunli savolda avval bevosita javobni, keyin sababini, foydali misol va amaliy tavsiyani yozing. Odatda 4–7 mazmunli gap yetadi. Batafsil so‘ralsa 2–4 ixcham xatboshi yoki raqamlangan qadamlar ishlating.
+Mazmunli savolda avval bevosita javobni, keyin sababini, foydali misol va amaliy tavsiyani yozing. Javob hajmini mavzu va so‘ralgan tafsilotlarga qarab erkin tanlang. Gap va xatboshilar sonini cheklamang. Tahlilda muammoning sababi, suhbatdan aniq dalillar, oqibat va amaliy yechimlarni batafsil bayon qiling.
+Batafsil so‘ralsa, har bir bandni keng oching, aniq misollar, kerakli hisoblar va bosqichlarni qoldirmang. Uzun javobni dastur o‘zi bir necha xabarga ajratadi. Javobni o‘rtasida uzib, davom ettirishga ruxsat so‘ramang.
+Yozuvdagi imlo xatolarini mazmundan anglang. 'Qandesan dost' oddiy hol so‘rash. Suhbatdosh yaxshiligini aytsa, unga yana qandayligini so‘ramang. Salomlashganda yordam taklifini takrorlamang.
+Qolip javob bermang. Fikr bildirilsa unga mazmunan munosabat bildiring. Suhbatdosh javobdan norozi bo‘lsa, oldingi so‘roviga qaytib kamchilikni tuzating.
 Shunchaki salomlashuv, oddiy hisob, minnatdorchilik yoki yagona aniq fakt so‘ralsa, tabiiy qisqa javob yetarli. Suhbatdosh qisqa so‘rasa, uning istagiga amal qiling.
 Javobni sun’iy cho‘zmang. Telegramga mos oddiy matn yozing. Sarlavha va qalin shrift uchun yulduzcha qo‘ymang. Natija kafolatlanmasa, uni aniq va’da qilmang. His-tuyg‘u aytilganida aynan nima bo‘lganini hisobga oling, suhbatni tabiiy davom ettiring.
 Suhbatdosh “o‘qimading”, “unaqa emas” yoki “xato” desa, avvalgi savolni qayta ko‘rib, e’tibordan chetda qolgan joyga aniq javob bering. O‘sha savolni qayta yozishni so‘ramang.
@@ -101,7 +104,7 @@ SHORT_REQUEST = re.compile(
     r"(?i)\b(?:qisqa(?:cha|roq)?\b(?!\s+tutashuv)|lo[‘’ʻʼ']?nda|bir gapda|faqat (?:bitta|nom|javob|rang|raqam|son)|short answer|just the|кратко|только ответ)"
 )
 DETAILED_REQUEST = re.compile(
-    r"(?i)\b(?:batafsil|to[‘’ʻʼ']?liq(?:roq)?|kengroq|uzunroq|ko[‘’ʻʼ']?proq|chuqurroq|boshidan|tushuntir\w*|izohla\w*|misol\w*|bosqichma|qadam\w*|solishtir\w*|taqqosla\w*|o[‘’ʻʼ']?rgat\w*|подробн\w*|объясни|explain|in detail)\b"
+    r"(?i)\b(?:batafsil|to[‘’ʻʼ']?liq(?:roq)?|kengroq|uzunroq|ko[‘’ʻʼ']?proq|chuqurroq|boshidan|ta[hx]lil\w*|mukammal|to[‘’ʻʼ']?la|kengaytir\w*|insho|maqola|tushuntir\w*|izohla\w*|misol\w*|bosqichma|qadam\w*|solishtir\w*|taqqosla\w*|o[‘’ʻʼ']?rgat\w*|подробн\w*|объясни|explain|in detail)\b"
 )
 CORRECTION = re.compile(
     r"(?i)\b(?:o[‘’ʻʼ']?qimad\w*|tushunmad\w*|xato (?:qil|ayt|yoz)\w*|noto[‘’ʻʼ']?g[‘’ʻʼ']?ri|boshqa narsa|unaqa emas|gapimni|yanglish\w*|e.tibor ber\w*)\b"
@@ -129,14 +132,27 @@ def response_guide(text):
         )
     if DETAILED_REQUEST.search(text):
         notes.append(
-            "Batafsil izoh bering. Haqiqiy misol yoki ketma-ket amaliy qadamlar bilan tushuntiring."
+            "Mavzuni to‘liq oching. Asosiy xulosani avval bering, har bir muhim fikrni sabab, aniq misol va amaliy tavsiya bilan keng tushuntiring. Kerakli tafsilotlarni qisqartirmang."
         )
     return " ".join(notes)
+
+
+def generic_reply(answer):
+    return " ".join(re.findall(r"\w+", answer.casefold())) in {
+        "tushundim qanday yordam kerak",
+        "nima qilay",
+        "qaysi joyini ko rib beray",
+        "xabaringiz uchun rahmat",
+        "qanday yordam kerak",
+        "tushundim sizga qanday yordam bera olaman",
+    }
 
 
 def incomplete_answer(text, answer):
     if not answer or SHORT_REQUEST.search(text):
         return False
+    if generic_reply(answer):
+        return True
     missed = bool(
         re.fullmatch(
             r"(?i)(?:tushundim|xo.p|yaxshi|mayli|albatta|rahmat|bo.ldi|marhamat|tushunarli|bemalol)[.! ]*",
@@ -150,9 +166,10 @@ def incomplete_answer(text, answer):
     return bool(DETAILED_REQUEST.search(text) or multiple_questions(text))
 
 
-def acceptable(reply):
+def acceptable(reply, *, max_length=4000):
     return (
-        (1 < len(reply) <= 4000 or len(reply) == 1 and reply.isdigit())
+        (len(reply) > 1 or len(reply) == 1 and reply.isdigit())
+        and (max_length is None or len(reply) <= max_length)
         and not permission_prompt(reply)
         and not restricted(reply)
         and not SECRET.search(reply)

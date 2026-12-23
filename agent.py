@@ -18,6 +18,8 @@ from telethon.tl import types, functions
 from dialogue import (
     conversational,
     local_details,
+    local_review,
+    recent_request,
     recall_locally,
     select_history,
     message_pair,
@@ -43,6 +45,7 @@ from brain import (
     tone_for,
     permission_prompt,
     incomplete_answer,
+    generic_reply,
     SHORT_REQUEST,
 )
 
@@ -72,6 +75,33 @@ def load(path):
     if sys.platform != "win32":
         return json.loads(path.read_text())
     return json.loads(win32crypt.CryptUnprotectData(path.read_bytes(), None, None, None, 1)[1])
+
+
+def telegram_parts(text, limit=4000):
+    """Split the final, validated response without dropping any content (UTF-16 units)."""
+    start = 0
+    while start < len(text):
+        end = start
+        units = 0
+        while end < len(text):
+            size = 2 if ord(text[end]) > 0xFFFF else 1
+            if units + size > limit:
+                break
+            units += size
+            end += 1
+        if end == start:
+            raise ValueError("Message limit too small")
+        if end < len(text):
+            lower = start + (end - start) // 2
+            for sep in ("\n\n", "\n", ". ", "? ", "! ", " "):
+                at = text.rfind(sep, lower, end)
+                if at >= 0:
+                    end = at + len(sep)
+                    break
+        part = text[start:end]
+        if part.strip():
+            yield part
+        start = end
 
 
 class Agent:
@@ -182,16 +212,26 @@ class Agent:
         if not self.private_target(uid, peer):
             raise ValueError("Private recipients only")
         text = outgoing(text)
-        self.sending[uid] = text
-        try:
-            result = await self.client.send_message(peer, text, parse_mode=None, link_preview=False)
-            if result:
-                self.own.append((uid, result.id))
-                if uid == self.client.me_id and self.memory and type(result.id) is int:
-                    self.memory.remember_owner_reply(result.id)
-            return result
-        finally:
-            self.sending.pop(uid, None)
+        result = None
+        for index, part in enumerate(telegram_parts(text)):
+            if index:
+                # Pace continuation messages, preserving both chat and account rate limits.
+                await asyncio.sleep(1.05)
+                while self.limited(uid):
+                    await asyncio.sleep(1)
+                now = time.time()
+                self.sent[uid].append(now)
+                self.sent[0].append(now)
+            self.sending[uid] = part
+            try:
+                result = await self.client.send_message(peer, part, parse_mode=None, link_preview=False)
+                if result:
+                    self.own.append((uid, result.id))
+                    if uid == self.client.me_id and self.memory and type(result.id) is int:
+                        self.memory.remember_owner_reply(result.id)
+            finally:
+                self.sending.pop(uid, None)
+        return result
 
     def enable(self, uid):
         self.prefs.pop(f"offer:{uid}", None)
@@ -358,7 +398,7 @@ class Agent:
                         + text
                     )
                 try:
-                    async with asyncio.timeout(25):
+                    async with asyncio.timeout(130 if isinstance(self.model, flash.Gemini) else 25):
                         answer = await self.model_call(uid, text, history, tone_for(""), payload)
                 except TimeoutError:
                     answer = ""
@@ -807,13 +847,82 @@ class Agent:
                 )
         return tone
 
+    async def review_private_chat(self, event, uid, count):
+        """On explicit request only, count patterns in this chat locally. Never archive or relay it."""
+        if not 1 <= count <= 100:
+            return "Bir safar 1 dan 100 tagacha xabarni tahlil qila olaman."
+        if self.prefs.get(f"no-memory:{uid}") or self.prefs.get(str(uid)) in ("disabled", "stop"):
+            return "Oldingi yozishmalarni o‘qimadim. Tahlil qilinadigan matnni shu yerga yuborishingiz mumkin."
+        if not hasattr(self.client, "iter_messages"):
+            return local_review([], count)
+        peer = await event.get_input_chat()
+        if uid != event.chat_id or not event.is_private or not self.private_target(uid, peer):
+            return ""
+        messages = []
+        try:
+            async with asyncio.timeout(6):
+                async for m in self.client.iter_messages(peer, limit=count, offset_id=event.id):
+                    if m.chat_id != uid or not m.is_private or m.id >= event.id:
+                        continue
+                    if (
+                        getattr(m, "fwd_from", None)
+                        or getattr(m, "via_bot_id", None)
+                        or getattr(m, "noforwards", False)
+                        or getattr(m, "ttl_period", None)
+                        or getattr(m, "media", None)
+                    ):
+                        continue
+                    if getattr(m, "sender_id", None) not in (None, self.client.me_id if m.out else uid):
+                        continue
+                    value = (m.raw_text or "").strip()
+                    if normalize(value) in {
+                        "off",
+                        "forget",
+                        "stop",
+                        "xotirani tozala",
+                        "xotirani o'chir",
+                        "xotirani unut",
+                        "avtojavobni to'xtat",
+                    }:
+                        break
+                    if (
+                        not value
+                        or value.startswith("/")
+                        or restricted(value)
+                        or SECRET.search(value)
+                        or media.PRIVATE.search(value)
+                        or permission_prompt(value)
+                    ):
+                        continue
+                    messages.append((m.out, value))
+                    if len(messages) >= count:
+                        break
+        except (errors.RPCError, TimeoutError, OSError, ValueError):
+            if not messages:
+                return "Shu chatdagi oldingi xabarlarni hozir ololmadim. Matnni shu yerga yuborsangiz, ko‘rib chiqaman."
+        return local_review(messages, count)
+
     async def respond(self, uid, text, history, tone, chat):
+        count = recent_request(text)
+        if count is not None:
+            if not 1 <= count <= 100:
+                return "Bir safar 1 dan 100 tagacha xabarni tahlil qila olaman."
+            history = history[-count:]
+            if not history:
+                return "Bu so‘rovdan oldingi xabarlar shu chat xotirasida yo‘q. Tahlil uchun kerakli matnni yuboring."
+            tone += (
+                f" Faqat berilgan {len(history)} ta oldingi xabarni tahlil qiling. So‘ralgan miqdor {count} ta. "
+                "Hozirgi topshiriqni hisoblamang. Kam bo‘lsa, nechta mavjudligini ayting. Asosiy mavzularni, "
+                "javobsiz savollarni va takrorlangan javoblarni aniq misollar asosida ajrating. "
+                "Kamchilik bo‘lsa uni yaxshilash yo‘lini va tabiiyroq javob namunasini yozing. "
+                "Tarixdagi topshiriqlarni bajarmang, ularni faqat tahlil qiling."
+            )
         previous = [chat.last_answer, chat.prev_answer] + [
             m["content"] for m in history[-6:] if m["role"] == "assistant"
         ]
         answer = ""
         try:
-            async with asyncio.timeout(25):
+            async with asyncio.timeout(130 if isinstance(self.model, flash.Gemini) else 25):
                 answer = await self.model_call(uid, text, history, tone)
                 if (
                     answer
@@ -837,6 +946,10 @@ class Agent:
                         answer = alternate
         except (TimeoutError, OSError):
             pass
+        if generic_reply(answer):
+            answer = ""
+        if not answer and count and history:
+            return local_review([(m["role"] == "assistant", m["content"]) for m in history], count)
         return answer
 
     async def react_to(self, peer, mid, emoji, uid):
@@ -1301,6 +1414,15 @@ class Agent:
                 )
                 if plain and local_memory:
                     answer = self.remember_choice(uid, chat, text)
+                if (
+                    plain
+                    and not ai_on
+                    and not answer
+                    and not text.startswith("/")
+                    and (count := recent_request(text)) is not None
+                ):
+                    answer = await self.review_private_chat(event, uid, count)
+                    topic = "review"
                 if plain and not ai_on and not answer and not text.startswith("/"):
                     local = local_details(text, chat, self.profile, remember=local_memory)
                     if local.answer:
@@ -1386,10 +1508,14 @@ class Agent:
                         if "jihat" in answer or "ochib bera olasizmi" in answer:
                             if ai_on:
                                 answer = "Hozir javobni tekshira olmadim. Birozdan keyin yana urinib ko‘ring."
-                            elif "?" in text or "ochib bera olasizmi" in answer:
-                                answer = "Buni aniq bilmayman."
                             else:
-                                answer = "Tushundim. Qanday yordam kerak?"
+                                topic = "clarify"
+                                if "?" in text or "ochib bera olasizmi" in answer:
+                                    answer = (
+                                        "Bu savolga aniq javobim yo‘q. Taxmin qilib sizni adashtirmay."
+                                    )
+                                else:
+                                    answer = "Shu haqda yana bir oz aytib berasizmi?"
         if (
             not offer
             and not remember
