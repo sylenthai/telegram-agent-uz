@@ -941,3 +941,54 @@ class Reliability(unittest.IsolatedAsyncioTestCase):
         await self.a.handle(msg(1, "Menga quyosh haqida she'r yoz"))
         self.assertEqual(self.model.call_count, 2)
         self.assertIn("Quyosh", self.client.send_message.call_args.args[1])
+
+    async def test_direct_chat_question_and_no_followup_command(self):
+        ask = "Menga quyosh haqida she’r yozib ber"
+        self.model.return_value = "Quyosh uyg‘otdi tongni."
+        await self.a.handle(
+            msg(1, "Shu chatda tashqi AI bilan suhbatlashishga roziman. " + ask, uid=82)
+        )
+        self.model.assert_called_once()
+        self.assertEqual(self.model.call_args.args[:2], (ask, []))
+        self.assertNotIn(82, self.a.full)
+        self.assertEqual(self.client.send_message.call_args.args[1], self.model.return_value)
+        for i in range(2, 7):
+            self.model.return_value = f"Yangi band raqami {i}."
+            await self.a.handle(msg(i, "Yana bir band yoz", uid=82))
+        self.assertEqual(self.model.call_args.args[1][0]["content"], ask)
+        self.assertEqual(len(self.model.call_args.args[1]), 10)
+        b = agent.Agent(self.client, self.a.prefs.copy(), True, self.model, self.state, self.memory)
+        self.assertIn(82, b.ai)
+        self.assertNotIn(83, b.ai)
+        b.cloud = True
+        with patch.object(b, "analyze", new_callable=AsyncMock) as analyze:
+            await b.handle(msg(7, "Tahlil qil", uid=82, media=Obj(), photo=True))
+            analyze.assert_not_called()
+        await b.handle(msg(8, "AIni o‘chir", uid=82))
+        self.assertNotIn(82, b.ai)
+        self.assertNotIn("text-only:82", b.prefs)
+
+    async def test_no_grant_on_ambiguous_or_quoted_messages(self):
+        head = "Shu chatda tashqi AI bilan gaplashishga roziman"
+        for i, ev in enumerate(
+            [
+                msg(1, "Ha. She’r yoz.", uid=83),
+                msg(2, head + "?", uid=83),
+                msg(3, head + ". Lekin faqat bir marta", uid=83),
+                msg(4, head, uid=83, fwd_from=True),
+                msg(5, head, uid=83, reply_to_msg_id=50),
+            ],
+            1,
+        ):
+            await self.a.handle(ev)
+            self.assertNotIn(83, self.a.ai)
+        self.model.assert_not_called()
+
+    async def test_answer_with_offer_keeps_only_request(self):
+        await self.a.handle(msg(1, "/help", uid=84))
+        await self.a.handle(msg(2, "Ha, roziman. Bahor haqida yoz.", uid=84, reply_to_msg_id=555))
+        self.model.assert_called_once()
+        self.assertEqual(self.model.call_args.args[0], "Bahor haqida yoz.")
+        self.assertEqual(list(self.memory.entries(84, full=True))[0][2], "Bahor haqida yoz.")
+        await self.a.handle(msg(3, "Rozi emasman", uid=84))
+        self.assertIn(84, self.a.full)

@@ -105,6 +105,54 @@ def telegram_parts(text, limit=4000):
         start = end
 
 
+# A direct, informed request to talk with external AI covers only text in this chat.
+# Never infer permission from a contact flag, general questions, forwards or quotes.
+TEXT_CONSENT = re.compile(
+    r"(?:men )?(?:shu|ushbu|bu) (?:chat|suhbat|yozishma)da (?:tashqi (?:ai|sun'iy intellekt) "
+    r"(?:bilan (?:gaplashish|suhbatlashish|yozishish)ga|(?:yangi )?xabarlarimga javob berishiga)"
+    r"|(?:yangi )?(?:matnli )?xabarlarimni tashqi (?:ai|sun'iy intellekt) (?:tahlil qilishiga|qayta ishlashiga))"
+    r" (?:roziman|ruxsat beraman)"
+)
+FULL_CONSENT = "shu chatdagi yangi yozishmalarni o'chirilguncha saqlashga va xabar, rasm, fayllarni tashqi ai tahlil qilishiga roziman"
+
+
+def consent_and_request(text, addressed, quoted):
+    if quoted and not addressed:
+        return None
+    split = re.fullmatch(r"([^.!?\n]+)(?:[.!\n]+(.*))?", text, re.S)
+    if not split:
+        return None
+    head, tail = split[1], split[2] or ""
+    head = " ".join(head.casefold().translate(str.maketrans("‘’ʻʼ", "'" * 4)).split())
+    tail = tail.strip()
+    if tail and (
+        tail.startswith(("/", "?"))
+        or re.search(
+            r"(?i)\b(?:lekin|ammo|biroq|faqat|emas\w*|agar|yo['‘’ʻʼ]?q|shart\w*|bekor|degani|ochir\w*|o.chir\w*|saqlama\w*|yuborma\w*|to.xtat\w*|rad et\w*|rozilik\w*|rozi\w*|ruxsat\w*|demadim|qilma\w*|no|except|but|stop|нет|не)\b",
+            tail,
+        )
+    ):
+        return None
+    if addressed and head in (
+        "ha",
+        "yes",
+        "да",
+        "mayli",
+        "roziman",
+        "ha roziman",
+        "ha, roziman",
+        "albatta roziman",
+        "ruxsat beraman",
+        "rozi bo'ldim",
+    ):
+        return "offered", tail
+    if not quoted and head == FULL_CONSENT:
+        return "full", tail
+    if not quoted and TEXT_CONSENT.fullmatch(head):
+        return "text", tail
+    return None
+
+
 class Agent:
     def __init__(self, client, prefs, ai_ready, model=None, state=None, memory=None):
         self.memory = memory
@@ -242,6 +290,7 @@ class Agent:
         self.ai.add(uid)
         if extended and self.memory:
             if extended == "full":
+                self.prefs.pop(f"text-only:{uid}", None)
                 self.full.add(uid)
                 self.prefs[f"full:{uid}"] = True
                 self.chats[uid].last_file = None
@@ -358,6 +407,8 @@ class Agent:
         owner = uid == self.client.me_id and event.chat_id == uid and event.out and self.ready
         if event.chat_id != uid or uid <= 0 or not event.is_private:
             return ""
+        if not owner and self.prefs.get(f"text-only:{uid}"):
+            return "Ilovani ochmadim. Savolingizni matn qilib yozishingiz mumkin."
         if not owner and uid not in self.full and not media.ASK.search(text):
             return "Tahlil kerak bo‘lsa, faylni savolingiz bilan birga yuboring. Maxfiy hujjatlarni yubormang."
         if not owner and self.prefs.get(str(uid)) == "disabled":
@@ -496,6 +547,18 @@ class Agent:
         self.restore(uid)
         if uid in self.archived:
             return select_history(self.memory.entries(uid, full=uid in self.full), question, quoted)
+        if self.prefs.get(f"text-only:{uid}") and uid not in self.persistent:
+            if self.history[uid].maxlen != 48:
+                self.history[uid] = deque(self.history[uid], maxlen=48)
+            turns = list(self.history[uid])
+            return select_history(
+                (
+                    (i, i + 1, turns[i]["content"], turns[i + 1]["content"])
+                    for i in range(len(turns) - 2, -1, -2)
+                ),
+                question,
+                budget=self.history_budget,
+            )
         turns = list(self.history[uid])
         if len(turns) <= 6 or not question:
             return turns[-6:]
@@ -527,6 +590,7 @@ class Agent:
         self.prefs.pop(f"offer:{uid}", None)
         self.prefs.pop(f"extended:{uid}", None)
         self.ai.discard(uid)
+        self.prefs.pop(f"text-only:{uid}", None)
         self.peers.pop(uid, None)
 
     async def owner_dialogs(self, text):
@@ -1044,7 +1108,10 @@ class Agent:
         cmd = text.casefold() if not event.fwd_from and not event.media else ""
         key = str(uid)
         phrase = cmd.rstrip(".! ").translate(str.maketrans("‘’ʻʼ", "'" * 4))
-        if re.fullmatch(r"(?:ai|sun'iy intellekt) ?(?:ni )?o'chir(?:ing)?|ai ?ga rozi emasman", phrase):
+        if re.fullmatch(
+            r"(?:ai|sun'iy intellekt) ?(?:ni )?o'chir(?:ing)?|(?:tashqi )?ai ?ga rozi emasman|(?:men )?(?:tashqi )?ai (?:uchun )?(?:roziligimni|ruxsatimni) (?:qaytarib olaman|bekor qilaman)",
+            phrase,
+        ):
             cmd = "/off"
         if phrase in ("avtojavobni to'xtat", "avtojavoblarni to'xtat"):
             cmd = "/stop"
@@ -1132,7 +1199,13 @@ class Agent:
             return
         quoted = getattr(event, "reply_to_msg_id", None)
         addressed = bool(quoted and quoted == self.offers.get(uid))
-        direct = addressed and phrase in ("ha", "yes", "да", "mayli")
+        consent = (
+            consent_and_request(text, addressed, quoted)
+            if self.ready and not event.fwd_from and not event.media
+            else None
+        )
+        scope, question = consent or ("", "")
+        direct = scope == "offered"
         if addressed and phrase in ("yo'q", "yoq", "нет", "no") and uid in self.ai:
             self.prefs.pop(f"extended:{uid}", None)
             self.prefs.pop(f"offer:{uid}", None)
@@ -1144,20 +1217,15 @@ class Agent:
             self.prefs[key] = "disabled"
             self.save_prefs()
             cmd = "/off"
-        # A participant can also specify the entire scope in one affirmative text.
-        # Never infer it from a greeting, a saved contact, a quote or a forward.
-        explicit_scope = (
-            self.ready
-            and self.memory
-            and not quoted
-            and not event.fwd_from
-            and not event.media
-            and phrase
-            == "shu chatdagi yangi yozishmalarni o'chirilguncha saqlashga va xabar, rasm, fayllarni tashqi ai tahlil qilishiga roziman"
-        )
-        if explicit_scope:
+        if scope == "full" and self.memory:
             self.prefs[f"extended:{uid}"] = "full"
             self.enable(uid)
+            cmd = "accept"
+        elif scope == "text":
+            if uid not in self.ai:
+                self.prefs.pop(f"extended:{uid}", None)
+                self.prefs[f"text-only:{uid}"] = True
+                self.enable(uid)
             cmd = "accept"
         elif direct or phrase in (
             "aiga roziman",
@@ -1178,6 +1246,10 @@ class Agent:
                 )
             ):
                 self.enable(uid)
+        if cmd == "accept" and question and uid in self.ai:
+            # Only the actual request is relayed, never the consent or earlier private messages.
+            text = question
+            cmd = ""
         if (
             cmd not in ("accept", "/help", "/tarix", "/off", "/memory", "/forget", "/keep")
             and text
@@ -1202,6 +1274,7 @@ class Agent:
             self.pending.pop(uid, None)
         if (
             uid in self.ai
+            and not self.prefs.get(f"text-only:{uid}")
             and self.cloud
             and not self.prefs.get(f"no-memory:{uid}")
             and (getattr(event, "photo", None) or getattr(event, "document", None))
@@ -1392,7 +1465,9 @@ class Agent:
                     source = last
                     attachment = True
             if attachment and self.cloud:
-                if not media.descriptor(source):
+                if self.prefs.get(f"text-only:{uid}"):
+                    answer = "Ilovani ochmadim. Savolingizni matn qilib yozishingiz mumkin."
+                elif not media.descriptor(source):
                     answer = media.FORMATS
                 else:
                     topic = "file"
@@ -1429,7 +1504,11 @@ class Agent:
                     if local.answer:
                         answer, topic = local.answer, local.topic
                 turn = local_turn(
-                    text, name, chat.topic, self.cloud, ai_on and bool(self.history.get(uid))
+                    text,
+                    name,
+                    chat.topic,
+                    self.cloud and not self.prefs.get(f"text-only:{uid}"),
+                    ai_on and bool(self.history.get(uid)),
                 )
                 if plain and not ai_on and not answer and not text.startswith("/"):
                     social = social_turn(text, chat)
@@ -1474,11 +1553,11 @@ class Agent:
                             if turn.topic == "skills":
                                 tone += (
                                     "Matnni tarjima qila olasiz, rasm va hujjatni tahlil qilasiz."
-                                    if self.cloud
+                                    if self.cloud and not self.prefs.get(f"text-only:{uid}")
                                     else "Matnli yordamchisiz."
                                 )
                             elif turn.topic == "analyze":
-                                tone += "Tahlil qilinadigan material yuborilmagan. Bitta sodda savol bering."
+                                tone += "Suhbatda tegishli matn bo‘lsa, bevosita uni tahlil qiling. Faqat material umuman yo‘q bo‘lsa, nimani tahlil qilish kerakligini so‘rang."
                         if chat.topic == "translate":
                             tone += " Oldin tarjima so‘ralgan. Yangi xabar boshqa mavzuga o‘tsa, yangi savolga javob bering."
                         elif chat.topic == "analyze":
@@ -1630,12 +1709,13 @@ class Agent:
             and answer not in (SAFE, PRIVATE)
         ):
             if uid in self.full:
-                if self.transcript_safe(event, event.raw_text.strip()):
+                current_text = self.pending.get(uid, [event.raw_text.strip()])[-1]
+                if self.transcript_safe(event, current_text):
                     self.memory.append(
                         uid,
                         event.id,
                         getattr(result, "id", 0),
-                        event.raw_text.strip(),
+                        current_text,
                         answer,
                         full=True,
                     )
