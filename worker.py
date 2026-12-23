@@ -34,6 +34,10 @@ def load_preferences(memory, account):
     return prefs
 
 
+def provider(config):
+    return flash.Gemini(config["gemini_key"])
+
+
 async def serve(config, stop):
     client = TelegramClient(
         StringSession(config["session"]),
@@ -62,7 +66,7 @@ async def serve(config, stop):
             client,
             prefs,
             True,
-            flash.Flash(config.get("flash_key", ""), config.get("backup_key", "")),
+            provider(config),
             memory=memory,
         )
         client.add_event_handler(handler.handle, events.NewMessage())
@@ -98,11 +102,15 @@ async def run():
         raise RuntimeError("Mount Railway volume at /data")
     config = json.loads(raw)
     config.pop("key", None)
-    config["flash_key"] = os.environ.pop("DEEPSEEK_API_KEY", "").strip()
-    print("Flash configured" if config["flash_key"] else "Flash key pending")
     config["memory_key"] = os.environ.pop("AGENT_MEMORY_KEY", "")
-    config["backup_key"] = os.environ.pop("GROQ_API_KEY", "")
-    print("Free backup configured" if config["backup_key"] else "Free backup key absent")
+    config["gemini_key"] = os.environ.pop("GEMINI_API_KEY", "").strip()
+    os.environ.pop("DEEPSEEK_API_KEY", None)
+    os.environ.pop("GROQ_API_KEY", None)
+    if not config["gemini_key"]:
+        print("WAITING: GEMINI_API_KEY required")
+        await stop.wait()
+        return
+    print("Gemini 3.5 Flash-Lite configured")
     delay = 5
     while not stop.is_set():
         try:

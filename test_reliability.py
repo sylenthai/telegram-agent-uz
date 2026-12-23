@@ -308,9 +308,15 @@ class Reliability(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Mening ismim", buf.getvalue())
         self.client.send_message.assert_awaited_once()
 
-    async def test_saved_messages_only_when_addressed(self):
+    async def test_saved_messages_skip_private_notes_and_forwards(self):
         for i, txt in enumerate(
-            ["Mening kundaligim", "Agent, parol 123456", "Ish uchun qayd", "Agentlik kelishuvi"], 1
+            [
+                "Qayd: Mening kundaligim",
+                "Agent, parol 123456",
+                "Eslatma: Ish uchun qayd",
+                "Note: Agentlik kelishuvi",
+            ],
+            1,
         ):
             await self.a.handle(msg(i, txt, uid=9, out=True))
         await self.a.handle(msg(5, "Agent, sir", uid=9, out=True, fwd_from=True))
@@ -563,3 +569,191 @@ class Reliability(unittest.IsolatedAsyncioTestCase):
         await self.a.handle(msg(6, "Men rus tilini o‘rganyapman.", uid=62))
         self.assertNotIn("25 daqiqa", self.client.send_message.call_args.args[1])
         self.model.assert_not_called()
+
+    def test_railway_uses_only_gemini_and_redacts_internal_answers(self):
+        import worker
+
+        model = worker.provider({"gemini_key": "dummy", "flash_key": "old", "backup_key": "older"})
+        data = {
+            "candidates": [
+                {
+                    "finishReason": "STOP",
+                    "content": {
+                        "parts": [{"text": "internal", "thought": True}, {"text": "Javob tayyor."}]
+                    },
+                }
+            ]
+        }
+        with patch.object(flash, "request", return_value=data) as call:
+            self.assertEqual(model("Savol", [], "", backup=True), "Javob tayyor.")
+            self.assertEqual(call.call_args.args[0], "generativelanguage.googleapis.com")
+            self.assertEqual(
+                call.call_args.args[1], "/v1beta/models/gemini-3.5-flash-lite:generateContent"
+            )
+            self.assertNotIn("dummy", str(call.call_args.args[2]))
+            self.assertEqual(call.call_args.args[3], "dummy")
+            self.assertFalse(model("AIza" + "p" * 35, [], ""))
+            self.assertFalse(model("AQ." + "y" * 42, [], ""))
+            call.assert_called_once()
+            data["candidates"][0]["content"]["parts"][1]["text"] = "Google Gemini"
+            self.assertFalse(model("Savol", [], ""))
+        with (
+            patch.object(flash, "request", side_effect=flash.ServiceError("HTTP 429", 20)) as call,
+            patch("builtins.print"),
+        ):
+            self.assertFalse(model("Savol", [], "", backup=True))
+            self.assertFalse(model("Savol", [], "", backup=True))
+            call.assert_called_once()
+
+    def test_gemini_header_and_private_data(self):
+        with patch("flash.http.client.HTTPSConnection") as connection:
+            conn = connection.return_value
+            response = conn.getresponse.return_value
+            response.status = 200
+            response.read.return_value = b"{}"
+            flash.request(flash.GEMINI_HOST, flash.GEMINI_PATH, {}, "dummy")
+            method, path, body, headers = conn.request.call_args.args
+            self.assertEqual(method, "POST")
+            self.assertEqual(headers["x-goog-api-key"], "dummy")
+            self.assertNotIn("Authorization", headers)
+            self.assertNotIn("dummy", path + body)
+            conn.close.assert_called_once()
+        self.assertFalse(
+            flash.gemini_payload(
+                "Rasm", [], "", {"type": "input_image", "image_url": "https://invalid"}
+            )
+        )
+        data = flash.gemini_payload(
+            "Savol",
+            [
+                {"role": "assistant", "content": "[Egasi yozgan] Juma kuni"},
+                {"role": "user", "content": "parol 123456"},
+            ],
+            "",
+            media.payload(".txt", b"Olma va anor"),
+        )
+        self.assertIn("Juma", str(data["contents"]))
+        self.assertIn("Olma", str(data["contents"]))
+        self.assertNotIn("123456", str(data))
+        self.assertEqual(data["contents"][0]["role"], "user")
+
+    async def test_saved_messages_natural_conversation_no_self_loop_after_restart(self):
+        await self.a.handle(msg(1, "Men uzumni yaxshi ko‘raman", uid=9, out=True))
+        self.model.assert_called_once()
+        self.assertEqual(self.model.call_args.args[0], "Men uzumni yaxshi ko‘raman")
+        self.assertFalse(self.model.call_args.args[1])
+        b = self.restart()
+        await b.handle(msg(555, "Mayli, tushundim.", uid=9, out=True))
+        self.model.assert_called_once()
+        self.model.return_value = "Uzumni yaxshi ko‘rishingizni aytgandingiz."
+        await b.handle(msg(556, "Qaysi mevani aytgandim?", uid=9, out=True))
+        self.assertEqual(self.model.call_count, 2)
+        self.assertIn("uzumni", str(self.model.call_args.args[1]))
+        self.assertEqual(self.client.send_message.call_args.args[0], 9)
+        await b.handle(msg(557, "xotirani tozala", uid=9, out=True))
+        self.assertFalse(list(self.memory.entries(9, full=True)))
+
+    async def test_saved_messages_media_without_caption_and_followup(self):
+        raw = b"Yashil va oq"
+
+        async def download(*args, **kw):
+            yield raw
+
+        self.client.iter_download = download
+        self.a.cloud = True
+        await self.a.handle(
+            msg(
+                1,
+                None,
+                uid=9,
+                out=True,
+                media=Obj(),
+                file=Obj(name="colors.txt", size=len(raw), mime_type="text/plain"),
+                document=True,
+                photo=None,
+            )
+        )
+        self.assertIn("Yashil", self.model.call_args.args[3]["text"])
+        await self.a.handle(msg(2, "Qanday ranglar?", uid=9, out=True, reply_to_msg_id=1))
+        self.assertEqual(self.model.call_count, 2)
+        self.assertIn("Yashil", self.model.call_args.args[3]["text"])
+        self.assertNotIn("Yashil", str(list(self.memory.entries(9, full=True))))
+        await self.a.handle(msg(3, "Javob", uid=9, out=True, fwd_from=True))
+        self.assertEqual(self.model.call_count, 2)
+
+    async def test_no_message_reaction_or_read_to_groups_or_channels(self):
+        from telethon.tl import types
+
+        for i, kw in enumerate(
+            [
+                dict(uid=-10, is_private=False),
+                dict(uid=-11, is_private=True),
+                dict(is_channel=True),
+                dict(is_group=True),
+            ],
+            1,
+        ):
+            await self.a.handle(msg(i, "Salom", **kw))
+        for peer in [
+            types.InputPeerChannel(12, 1),
+            types.InputPeerChat(12),
+            -12,
+            types.InputPeerUser(888, 1),
+        ]:
+            with self.assertRaises(ValueError):
+                await self.a.send(42, peer, "Send nothing")
+            self.assertFalse(await self.a.react_to(peer, 1, "👍", 42))
+        self.model.assert_not_called()
+        self.client.send_message.assert_not_called()
+        self.assertTrue(self.a.private_target(9, types.InputPeerSelf()))
+        self.assertTrue(self.a.private_target(42, types.InputPeerUser(42, 17)))
+
+    async def test_owner_only_readonly_dialog_preview(self):
+        async def dialogs(**kwargs):
+            for index, title, group, protected in [
+                (1, "Sinfdoshlar", True, False),
+                (2, "Yangiliklar", False, False),
+                (3, "Yopiq", False, True),
+            ]:
+                yield Obj(
+                    id=-index,
+                    name=title,
+                    is_group=group,
+                    is_channel=True,
+                    entity=Obj(noforwards=protected),
+                    message=Obj(raw_text=title + " matni"),
+                    unread_count=2,
+                )
+
+        self.client.iter_dialogs = Mock(side_effect=dialogs)
+        await self.a.handle(msg(1, "Kanallarim", uid=67))
+        self.client.iter_dialogs.assert_not_called()
+        await self.a.handle(msg(2, "Kanallarim", uid=9, out=True))
+        result = self.client.send_message.call_args.args[1]
+        self.assertIn("Yangiliklar", result)
+        self.assertNotIn("Sinfdoshlar", result)
+        await self.a.handle(msg(3, "Kanal 1", uid=9, out=True))
+        self.assertIn("Yangiliklar matni", self.client.send_message.call_args.args[1])
+        await self.a.handle(msg(4, "Kanal 2", uid=9, out=True))
+        self.assertNotIn("Yopiq matni", self.client.send_message.call_args.args[1])
+        await self.a.handle(msg(5, "Guruhlarimni ko‘rsat", uid=9, out=True))
+        self.assertIn("Sinfdoshlar", self.client.send_message.call_args.args[1])
+        await self.a.handle(msg(6, "Guruh 1", uid=9, out=True))
+        self.assertIn("Sinfdoshlar matni", self.client.send_message.call_args.args[1])
+        self.assertTrue(all(c.args[0] == 9 for c in self.client.send_message.call_args_list[1:]))
+        self.assertFalse(list(self.memory.entries(9, full=True)))
+        self.model.assert_not_called()
+
+    async def test_plain_language_permission_stays_with_sender(self):
+        phrase = "Shu chatdagi yangi yozishmalarni o‘chirilguncha saqlashga va xabar, rasm, fayllarni tashqi AI tahlil qilishiga roziman."
+        await self.a.handle(msg(1, phrase, uid=60, fwd_from=True))
+        await self.a.handle(msg(2, phrase, uid=60, reply_to_msg_id=500))
+        self.assertNotIn(60, self.a.full)
+        await self.a.handle(msg(3, phrase, uid=61))
+        self.assertIn(61, self.a.full)
+        await self.a.handle(msg(4, "Birinchi savol", uid=61))
+        self.model.assert_called_once()
+        self.assertNotIn(60, self.a.ai)
+        await self.a.handle(msg(5, "Avtojavobni to‘xtat", uid=61))
+        self.assertNotIn(61, self.a.ai)
+        self.assertFalse(list(self.memory.entries(61, full=True)))

@@ -21,6 +21,16 @@ RULES = (
 )
 
 HIDDEN = (
+    "gemini",
+    "джемини",
+    "гемини",
+    "jemini",
+    "google",
+    "гугл",
+    "gugl",
+    "deepmind",
+    "flashlite",
+    "generativelanguage",
     "openai",
     "chatgpt",
     "gpt",
@@ -108,6 +118,9 @@ class Memory:
         with self._db() as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute(
+                "CREATE TABLE IF NOT EXISTS owner_replies (mid INTEGER PRIMARY KEY, stamp INTEGER NOT NULL)"
+            )
+            db.execute(
                 "CREATE TABLE IF NOT EXISTS delivery (uid INTEGER PRIMARY KEY, mid INTEGER NOT NULL, stamp INTEGER NOT NULL)"
             )
             db.execute(
@@ -127,8 +140,22 @@ class Memory:
         finally:
             db.close()
 
+    def remember_owner_reply(self, mid):
+        with self._db() as db:
+            db.execute("INSERT OR REPLACE INTO owner_replies VALUES(?,?)", (mid, int(time.time())))
+
+    def is_owner_reply(self, mid):
+        with self._db() as db:
+            return bool(
+                db.execute(
+                    "SELECT 1 FROM owner_replies WHERE mid=? AND stamp>=?",
+                    (mid, int(time.time()) - 180),
+                ).fetchone()
+            )
+
     def recent_deliveries(self):
         with self._db() as db:
+            db.execute("DELETE FROM owner_replies WHERE stamp<?", (int(time.time()) - 180,))
             db.execute("DELETE FROM delivery WHERE stamp<?", (int(time.time()) - 180,))
             return dict(db.execute("SELECT uid,mid FROM delivery"))
 
@@ -292,6 +319,7 @@ class Memory:
     def expire(self):
         if (self.folder / "history.sqlite3").exists():
             with self._db() as db:
+                db.execute("DELETE FROM owner_replies WHERE stamp<?", (int(time.time()) - 180,))
                 db.execute("DELETE FROM delivery WHERE stamp<?", (int(time.time()) - 180,))
                 db.execute("DELETE FROM history WHERE stamp<=?", (int(time.time()) - 30 * 86400,))
         for path in self.folder.glob("*.topic"):

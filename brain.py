@@ -7,6 +7,7 @@ from privacy import IDENTITY, RULES, restricted
 NOTICE = "Shu chatda keyingi matnlarni mahalliy AI bilan qayta ishlash uchun shu xabarga «Ha» deb javob bering. O‘chirish uchun /off."
 SAFE = "Bu masalani akkaunt egasi bilan bevosita hal qilganingiz ma’qul."
 SECRET = re.compile(
+    r"(?:AIza|AQ\.)[A-Za-z0-9_-]{16,}|\b[0-9]{7,}:[A-Za-z0-9_-]{25,}|"
     r"\b(?:gsk_|gh[pousr]_|github_pat_|xox[baprs]-|sk-)[a-z0-9_-]{12,}|\bbearer\s+[a-z0-9._~+/=-]{10,}|"
     r"-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----|"
     r"(?<!\d)(?!(?:19|20)\d{2}(?!\d))\d{4,8}(?!\d)|(?:\d[ -]?){9,}|"

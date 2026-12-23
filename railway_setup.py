@@ -48,7 +48,7 @@ async def setup():
     finally:
         await client.disconnect()
     upload(dict(app_id=app_id,secret=secret,session=session),project,service,environment)
-    print("Railway sozlamasi yuborildi. DEEPSEEK_API_KEY ni Variables orqali kiriting.")
+    print("Railway sozlamasi yuborildi. GEMINI_API_KEY ni Variables orqali kiriting.")
 
 
 if __name__=="__main__":

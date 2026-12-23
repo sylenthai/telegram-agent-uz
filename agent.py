@@ -118,7 +118,8 @@ class Agent:
         self.pending = {}
         self.pending_ids = {}
         self.owner_lock = asyncio.Lock()
-        self.owner_replies = deque(maxlen=120)
+        self.dialog_index = {}
+        self.history_budget = 64000 if isinstance(model, flash.Gemini) else 24000
         self.greeted = {}
         self.chats = defaultdict(Chat)
         self.extended = set()
@@ -165,13 +166,29 @@ class Agent:
             except Exception:
                 print("Delivery marker unavailable")
 
+    def private_target(self, uid, peer):
+        if type(uid) is not int or uid <= 0 or uid == 777000:
+            return False
+        if type(peer) is int:
+            return peer == uid
+        if isinstance(peer, types.InputPeerSelf):
+            return uid == self.client.me_id
+        return (
+            isinstance(peer, (types.InputPeerUser, types.PeerUser, types.InputPeerUserFromMessage))
+            and peer.user_id == uid
+        )
+
     async def send(self, uid, peer, text):
+        if not self.private_target(uid, peer):
+            raise ValueError("Private recipients only")
         text = outgoing(text)
         self.sending[uid] = text
         try:
             result = await self.client.send_message(peer, text, parse_mode=None, link_preview=False)
             if result:
                 self.own.append((uid, result.id))
+                if uid == self.client.me_id and self.memory and type(result.id) is int:
+                    self.memory.remember_owner_reply(result.id)
             return result
         finally:
             self.sending.pop(uid, None)
@@ -297,11 +314,14 @@ class Agent:
         ext = media.descriptor(event)
         if not ext:
             return media.FORMATS
-        if uid not in self.full and not media.ASK.search(text):
+        owner = uid == self.client.me_id and event.chat_id == uid and event.out and self.ready
+        if event.chat_id != uid or uid <= 0 or not event.is_private:
+            return ""
+        if not owner and uid not in self.full and not media.ASK.search(text):
             return "Tahlil kerak bo‘lsa, faylni savolingiz bilan birga yuboring. Maxfiy hujjatlarni yubormang."
-        if self.prefs.get(str(uid)) == "disabled":
+        if not owner and self.prefs.get(str(uid)) == "disabled":
             return "AI o‘chiq. Ruxsat haqida ma’lumot olish uchun /help yuboring."
-        if self.prefs.get(str(uid)) != self.enabled:
+        if not owner and self.prefs.get(str(uid)) != self.enabled:
             return "Faylni ochmadim. Tahlil uchun ruxsat bergach, uni savolingiz bilan qayta yuboring."
         if media.PRIVATE.search(text):
             return SAFE
@@ -320,16 +340,26 @@ class Agent:
                 raw = await media.download(self.client, event)
                 payload = await self.bounded(self.parsers, media.prepare, ext, raw)
                 del raw
-                if uid not in self.ai or self.newest.get(uid) != current_id:
+                if (not owner and uid not in self.ai) or self.newest.get(uid) != current_id:
                     return ""
-                if uid in self.full and not media.ASK.search(text):
+                history = []
+                if self.memory and (owner or uid in self.full):
+                    history = await self.bounded(
+                        self.searches,
+                        select_history,
+                        self.memory.entries(uid, full=True, exclude=(current_id,)),
+                        text,
+                        getattr(event, "reply_to_msg_id", None),
+                        budget=9000,
+                    )
+                if (owner or uid in self.full) and not media.ASK.search(text):
                     text = (
-                        "Yuborilgan materialni qisqacha tushuntiring. Matn bo‘lsa asosiy mazmunini ayting. "
+                        "Avval ilovadagi aniq mazmunni tushuntiring. Rasmda ko‘rinadigan narsalarni, hujjatda muhim bandlarni va jadvalda sonlarni ajrating. Yetishmagan ma’lumotni taxmin qilmang. Izoh bo‘lsa aynan shunga javob bering.\n"
                         + text
                     )
                 try:
                     async with asyncio.timeout(25):
-                        answer = await self.model_call(uid, text, [], tone_for(""), payload)
+                        answer = await self.model_call(uid, text, history, tone_for(""), payload)
                 except TimeoutError:
                     answer = ""
                 if not answer:
@@ -458,60 +488,192 @@ class Agent:
         self.ai.discard(uid)
         self.peers.pop(uid, None)
 
+    async def owner_dialogs(self, text):
+        """Explicit read-only requests from Saved Messages. No joins, posts or AI uploads."""
+        phrase = normalize(text)
+        listing = re.fullmatch(
+            r"(?:(?:mening|telegramdagi) )?(guruh|kanal)(?:larim(?:ni)?|larni)(?: ro'yxati(?:ni)?)?(?: ko'rsat(?:ing)?| chiqar| ber| sanab ber)?(?: (\d{1,3}))?",
+            phrase,
+        )
+        preview = re.fullmatch(
+            r"(guruh|kanal) (\d{1,4})(?: oxirgi (?:xabar|post)(?:ni)?(?: ko'rsat)?)?", phrase
+        )
+        if not listing and not preview:
+            return None
+        group = (listing or preview)[1] == "guruh"
+        kind = "Guruh" if group else "Kanal"
+        number = int((listing or preview)[2] or 1)
+        if number < 1:
+            return "Raqamlar 1 dan boshlanadi."
+        if not hasattr(self.client, "iter_dialogs"):
+            return "Bu akkauntda ro‘yxatni o‘qiy olmadim."
+        if preview:
+            remembered = self.dialog_index.get((group, number))
+            if not remembered or time.monotonic() - remembered[0] > 300:
+                return f"Avval «{kind}larim» deb yozing. Raqamlar 5 daqiqa saqlanadi."
+            target = remembered[1]
+        else:
+            target = None
+            if number == 1:
+                self.dialog_index = {k: v for k, v in self.dialog_index.items() if k[0] != group}
+        lines = []
+        start = (number - 1) * 15
+        count = 0
+        try:
+            async with asyncio.timeout(18):
+                async for d in self.client.iter_dialogs(limit=1000, ignore_migrated=True):
+                    if not (d.is_group if group else d.is_channel and not d.is_group):
+                        continue
+                    if not isinstance(d.id, int) or d.id >= 0 or getattr(d.entity, "left", False):
+                        continue
+                    count += 1
+                    if preview and d.id != target:
+                        continue
+                    if listing and count <= start:
+                        continue
+                    title = " ".join((d.name or kind).split())[:85]
+                    if restricted(title) or SECRET.search(title) or media.PRIVATE.search(title):
+                        title = kind
+                    if preview:
+                        m = d.message
+                        if (
+                            not m
+                            or getattr(d.entity, "noforwards", False)
+                            or getattr(m, "noforwards", False)
+                            or getattr(m, "ttl_period", None)
+                            or getattr(m, "fwd_from", None)
+                            or getattr(getattr(m, "media", None), "ttl_seconds", None)
+                        ):
+                            return "Bu yerdagi so‘nggi xabarni ko‘rsata olmayman."
+                        body = " ".join((m.raw_text or "").split())
+                        if not body:
+                            return f"{title} — oxirgi xabarda matn yo‘q."
+                        if (
+                            SECRET.search(body)
+                            or restricted(body)
+                            or media.PRIVATE.search(body)
+                            or permission_prompt(body)
+                        ):
+                            return f"{title} — oxirgi xabar himoyalangan."
+                        return (
+                            f"{title} · oxirgi xabar\n«{body[:650]}"
+                            + ("…" if len(body) > 650 else "")
+                            + "»"
+                        )
+                    if len(lines) == 15:
+                        lines.append(f"Keyingi sahifa uchun «{kind}larim {number + 1}» deb yozing.")
+                        break
+                    self.dialog_index[group, count] = (time.monotonic(), d.id)
+                    lines.append(f"{count}. {title} · {min(999, d.unread_count or 0)} ta o‘qilmagan")
+        except errors.FloodWaitError:
+            raise
+        except (errors.RPCError, OSError, TimeoutError, ValueError):
+            return "Ro‘yxatni hozir o‘qiy olmadim. Keyinroq urinib ko‘ring."
+        if not lines:
+            return "Bu ro‘yxatda ko‘rsatadigan suhbat topilmadi."
+        return "\n".join(lines) + f"\nOxirgi xabarni ko‘rish uchun «{kind} {start + 1}» deb yozing."
+
     async def ask_owner(self, event):
-        # Saved Messages also contains private notes. Only explicit addresses and replies are questions.
+        """The owner explicitly uses this self-chat as a personal assistant."""
         uid = self.client.me_id
+        attachment = bool(getattr(event, "photo", None) or getattr(event, "document", None))
         if (
             not event.out
-            or event.media
+            or getattr(event, "sender_id", None) not in (None, uid)
             or event.fwd_from
             or event.via_bot_id
             or getattr(event, "noforwards", False)
+            or getattr(event.media, "ttl_seconds", None)
+            or getattr(event, "ttl_period", None)
+            or (event.media and not attachment)
             or time.time() - event.date.timestamp() > 90
             or event.id <= self.newest.get(uid, 0)
             or not self.ready
         ):
             return
-        raw = event.raw_text.strip()
+        raw = (event.raw_text or "").strip()
         quoted = getattr(event, "reply_to_msg_id", None)
-        match = re.fullmatch(r"(?is)(?:agent|yordamchi)\s*[,!:]\s*(.+)", raw)
-        if not match and quoted not in self.owner_replies:
-            return
-        text = (match[1] if match else raw).strip()
+        text = re.sub(r"(?is)^(?:agent|yordamchi)\s*[,!:]\s*", "", raw).strip()
         if (
-            not text
+            (not text and not attachment)
             or text.startswith("/")
+            or re.match(r"(?i)^(qayd|eslatma|note|личное)\s*:", text)
             or SECRET.search(text)
             or media.PRIVATE.search(text)
             or permission_prompt(text)
         ):
             return
         async with self.owner_lock:
-            if self.limited(uid) or event.id <= self.newest.get(uid, 0):
+            if (
+                self.limited(uid)
+                or event.id <= self.newest.get(uid, 0)
+                or (uid, event.id) in self.own
+                or (self.memory and self.memory.is_owner_reply(event.id))
+            ):
                 return
             self.newest[uid] = event.id
             self.activity[uid] = time.monotonic()
             self.sent[uid].append(time.time())
             self.sent[0].append(time.time())
             chat = self.chats[uid].fresh(keep_alias=True)
-            if normalize(text) in {"xotirani tozala", "xotirani o'chir", "xotirani unut"}:
+            save_turn = False
+            answer = ""
+            special = await self.owner_dialogs(text) if not attachment else None
+            if special is not None:
+                answer = special
+            elif not attachment and normalize(text) in {
+                "xotirani tozala",
+                "xotirani o'chir",
+                "xotirani unut",
+            }:
                 self.clear_memory(uid)
-                self.owner_replies.clear()
+                self.dialog_index.clear()
                 answer = "Shaxsiy savollaringiz xotirasini tozaladim."
-                save_turn = False
+            elif attachment:
+                if self.cloud and media.descriptor(event):
+                    chat.last_file = event
+                    chat.advance("file")
+                    asyncio.get_running_loop().call_later(300, self.expire_file, uid, event.id)
+                    answer = await self.analyze(event, text, uid, event.id)
+                else:
+                    answer = media.FORMATS
+            elif (
+                chat.last_file
+                and (
+                    quoted == chat.last_file.id
+                    or (
+                        not quoted
+                        and (
+                            ANALYZE.fullmatch(normalize(text))
+                            or re.search(
+                                r"(?i)\b(?:rasm|fayl|surat|jadval|hujjat|skrinshot|pdf)(?:ni|da|dagi|dan|ga|ning)?\b",
+                                text,
+                            )
+                        )
+                    )
+                )
+                and -15 <= time.time() - chat.last_file.date.timestamp() < 300
+            ):
+                answer = await self.analyze(chat.last_file, text, uid, event.id)
             else:
                 identity = identity_reply(text)
                 answer = identity or calculate(text)
                 save_turn = not identity
+                if self.memory and save_turn:
+                    try:
+                        self.memory.append(uid, event.id, 0, text, "", full=True)
+                    except Exception:
+                        print("Owner history write unavailable")
                 history = list(self.history[uid])
                 if self.memory:
                     try:
                         history = await self.bounded(
                             self.searches,
                             select_history,
-                            self.memory.entries(uid, full=True),
+                            self.memory.entries(uid, full=True, exclude=(event.id,)),
                             text,
                             quoted,
+                            budget=self.history_budget,
                         )
                     except Exception:
                         print("Owner history unavailable")
@@ -520,14 +682,14 @@ class Agent:
                         uid,
                         text,
                         history,
-                        "Egasi shaxsan sizga savol beryapti. Uning savoliga batafsil, aniq va foydali javob bering. Boshqa suhbatlarga kirishingiz yo‘q.",
+                        "Siz bilan egangizning o‘zi suhbatlashyapti. Yangi savolni o‘qing, u so‘ragan ishni shu yerda bajaring. Uning tuzatishlarini eslang. Boshqa chatlarni taxmin qilmang.",
                         chat,
                     )
                 if not answer or permission_prompt(answer):
                     answer = (
                         recall_locally(text, history)
                         or local_turn(text, "", chat.topic, False, bool(history)).answer
-                        or "Hozir aniq javob ololmadim. Birozdan keyin urinib ko‘ring."
+                        or "Hozir javob ololmadim. Birozdan keyin urinib ko‘ring."
                     )
                     save_turn = False
             answer = outgoing(natural(answer, text))
@@ -538,8 +700,6 @@ class Agent:
             peer = await event.get_input_chat()
             reply = await self.send(uid, peer, answer)
             rid = getattr(reply, "id", None)
-            if type(rid) is int:
-                self.owner_replies.append(rid)
             self.mark_delivered(uid, event.id)
             if save_turn and answer != PRIVATE:
                 chat.advance("answer")
@@ -679,7 +839,9 @@ class Agent:
             pass
         return answer
 
-    async def react_to(self, peer, mid, emoji):
+    async def react_to(self, peer, mid, emoji, uid):
+        if not self.private_target(uid, peer):
+            return False
         try:
             async with asyncio.timeout(4):
                 await self.client(
@@ -721,16 +883,21 @@ class Agent:
 
     async def handle(self, event):
         uid = event.chat_id
-        if not event.is_private or not uid or uid == 777000:
+        if (
+            not event.is_private
+            or not uid
+            or uid <= 0
+            or uid == 777000
+            or getattr(event, "is_group", False)
+            or getattr(event, "is_channel", False)
+        ):
             return
         if uid == self.client.me_id:
-            if (
-                not event.raw_text
-                or (uid, event.id) in self.own
-                or self.sending.get(uid) == event.raw_text
+            if (uid, event.id) in self.own or (
+                uid in self.sending and self.sending[uid] == event.raw_text
             ):
                 return
-            if event.raw_text.strip().startswith("/"):
+            if (event.raw_text or "").strip().startswith("/"):
                 self.owner_command(event)
             else:
                 try:
@@ -746,12 +913,13 @@ class Agent:
             return
         self.prune_idle()
         text = (event.raw_text or "").strip()
-        if not event.out and (
-            event.via_bot_id
+        if (
+            getattr(event, "ttl_period", None)
             or getattr(event.media, "ttl_seconds", None)
             or getattr(event, "noforwards", False)
-            or getattr(event, "sender_id", uid) != uid
         ):
+            return
+        if not event.out and (event.via_bot_id or getattr(event, "sender_id", uid) != uid):
             return
         if (
             not text
@@ -862,7 +1030,22 @@ class Agent:
             self.prefs[key] = "disabled"
             self.save_prefs()
             cmd = "/off"
-        if direct or phrase in (
+        # A participant can also specify the entire scope in one affirmative text.
+        # Never infer it from a greeting, a saved contact, a quote or a forward.
+        explicit_scope = (
+            self.ready
+            and self.memory
+            and not quoted
+            and not event.fwd_from
+            and not event.media
+            and phrase
+            == "shu chatdagi yangi yozishmalarni o'chirilguncha saqlashga va xabar, rasm, fayllarni tashqi ai tahlil qilishiga roziman"
+        )
+        if explicit_scope:
+            self.prefs[f"extended:{uid}"] = "full"
+            self.enable(uid)
+            cmd = "accept"
+        elif direct or phrase in (
             "aiga roziman",
             "ai ga roziman",
             "ai'ga roziman",
@@ -1046,10 +1229,10 @@ class Agent:
             if self.ready and state != self.enabled:
                 offer = True
             else:
-                answer = "Savolingizni yozing. AI javoblarini to‘xtatish uchun «AIni o‘chir» deng."
+                answer = "Savolingizni yozavering."
             if self.memory and cmd == "/help" and not offer:
                 if uid in self.full:
-                    answer += " To‘liq xotira yoqilgan. /forget uni o‘chiradi."
+                    answer += " Shu suhbatdagi oldingi gaplaringizni ham hisobga olaman."
                 elif uid in self.archived:
                     answer += (
                         " 30 kunlik xotira yoqilgan. O‘chirish uchun «Xotirani tozala» deb yozing."
@@ -1106,9 +1289,7 @@ class Agent:
                     elif state == self.enabled:
                         answer = await self.analyze(source, text, uid, event.id)
                     elif state == "disabled":
-                        answer = (
-                            "Faylni tahlil qilish uchun AI o‘chiq. Sozlamalar /help orqali ochiladi."
-                        )
+                        answer = "Faylni ochmadim. Qaysi qismi haqida savolingiz bor?"
                     else:
                         answer = "Faylni ochmadim. Kerakli joyini matn qilib yubora olasizmi?"
             elif attachment or not text:
@@ -1151,6 +1332,7 @@ class Agent:
                                     ),
                                     text,
                                     quoted,
+                                    budget=self.history_budget,
                                 )
                             except Exception:
                                 print("Archive search unavailable")
@@ -1220,7 +1402,7 @@ class Agent:
         if offer:
             answer = self.notice
             if self.memory:
-                answer = "Bu chatdagi yangi matnlar o‘chirilguncha shifrlab saqlanadi. Asosiy yoki zaxira tashqi AI suhbatning kerakli qismlari, yangi rasm va fayllarni avtomatik tahlil qiladi. Yoqish uchun shu xabarga «Ha» deb javob bering. O‘chirish uchun /off."
+                answer = "Shu chatdagi yangi yozishmalar o‘chirilguncha shifrlab saqlanadi. Tashqi AI tegishli xabarlar, yangi rasm va fayllarni tahlil qiladi. Bunga rozi bo‘lsangiz, shu xabarga «Ha» deb javob bering. Keyin «Avtojavobni to‘xtat» deb bekor qilishingiz mumkin."
             topic = "permission"
         if not offer and permission_prompt(answer):
             remember = False
@@ -1237,12 +1419,12 @@ class Agent:
         if self.limited(uid) or self.newest.get(uid) != event.id:
             return
         peer = await event.get_input_chat()
-        if self.newest.get(uid) != event.id:
+        if self.newest.get(uid) != event.id or not self.private_target(uid, peer):
             return
         now = time.time()
         self.sent[uid].append(now)
         self.sent[0].append(now)
-        reacted = bool(emoji and await self.react_to(peer, event.id, emoji))
+        reacted = bool(emoji and await self.react_to(peer, event.id, emoji, uid))
         if reacted:
             chat.reacted = time.monotonic()
             result = None
@@ -1332,6 +1514,14 @@ class Agent:
                 )
             self.history[uid].extend(message_pair(text, answer))
             self.persist(uid)
+
+        # Acknowledge only the private message we actually answered.
+        if isinstance(self.client, TelegramClient) and self.private_target(uid, peer):
+            try:
+                async with asyncio.timeout(4):
+                    await self.client.send_read_acknowledge(peer, max_id=event.id)
+            except (errors.RPCError, TimeoutError, OSError, ValueError):
+                pass
 
 
 def available():
